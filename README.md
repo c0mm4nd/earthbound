@@ -310,16 +310,11 @@ LAYERZERO_API_KEY=lz_...
 
 ## Deployment Notes
 
-The Railway deployment target is the `earthbound` service in the `web3research` project's `production` environment. Its generated public domain is `earthbound-production.up.railway.app`. The multi-stage Dockerfile builds Next.js standalone output and serves it as a non-root user on Railway's `PORT` (default 3000).
+The Railway deployment target is the `earthbound` service in the `web3research` project's `production` environment at `https://earthbound.web3resear.ch`. Railway deploys each push to `main` in [`c0mm4nd/earthbound`](https://github.com/c0mm4nd/earthbound). The multi-stage Dockerfile builds Next.js standalone output and serves it as a non-root user on Railway's `PORT` (default 3000).
 
 `railway.json` enables Serverless auto-sleep (`sleepApplication: true`), uses one replica, and checks `/api/health` during deployment. Next.js telemetry is disabled in the build and runtime images. There are no server-side keepalive jobs; active browser quote requests still count as traffic and can keep the service awake. Railway controls the idle threshold, and the first visit after sleeping can incur a cold start.
 
-Deploy the current working tree with the Railway CLI after linking the target service:
-
-```bash
-railway link --project web3research --service earthbound --environment production
-railway up --service earthbound
-```
+Merge release changes into `main` and verify the corresponding commit in Railway's deployment history. The Docker build checks that the standalone output contains the committed ICO, SVG, and Apple touch icon and rejects the default Next.js favicon. For a retry, redeploy the commit from Railway's deployment history.
 
 The default direct OFT path needs no API key. `LAYERZERO_API_KEY` remains optional for LayerZero API routes. Set secrets as Railway service variables; `.env` files are excluded from Docker build context. Request forwarding headers and `RAILWAY_PUBLIC_DOMAIN` supply the public origin; `NEXT_PUBLIC_APP_URL` is an optional override.
 

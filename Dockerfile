@@ -9,7 +9,7 @@ WORKDIR /app
 ENV NEXT_TELEMETRY_DISABLED=1
 COPY --from=dependencies /app/node_modules ./node_modules
 COPY . .
-RUN npm run test:security && npm run build
+RUN npm run test:security && npm run build && node scripts/test-deployment-icons.mjs
 
 FROM node:24-bookworm-slim AS runner
 WORKDIR /app
