@@ -9,7 +9,7 @@ export type BridgeChainType =
   | "IOTAMOVE"
   | string;
 
-export type BridgeApiProvider = "stargate" | "stargate-v2" | "layerzero" | "ccip" | "cctp";
+export type BridgeApiProvider = "stargate" | "stargate-v2" | "layerzero" | "ccip" | "cctp" | "wormhole";
 
 export interface BridgeChain {
   name: string;
@@ -21,7 +21,8 @@ export interface BridgeChain {
 }
 
 export interface BridgeToken {
-  bridgeProviders?: Array<"layerzero" | "ccip" | "cctp">;
+  bridgeProviders?: Array<"layerzero" | "ccip" | "cctp" | "wormhole">;
+  wormhole?: string[];
   ccip?: { destinations: Array<{ chainKey: string; address: string }> };
   isSupported?: boolean;
   isBridgeable?: boolean;
@@ -46,6 +47,8 @@ export interface QuoteRouteStep {
 
 export interface QuoteFee {
   type: string;
+  // Already reflected in dstAmount (including negative fees/rewards), not paid extra.
+  includedInAmount?: boolean;
   amount?: string;
   amountUsd?: string;
   chainKey?: string;
@@ -115,6 +118,9 @@ export type QuoteUserStep =
 
 export interface BridgeQuote {
   provider?: BridgeApiProvider;
+  wormhole?: import("./wormhole-record").WormholeIntent & { quotedAt: number; requestedAmount?: string };
+  wormholeGovernor?: import("./wormhole-record").WormholeGovernor;
+  wormholeNttCapacity?: { sourceOutbound: string; destinationInbound: string };
   cctpNative?: import("./cctp-native").CctpNativeIntent & { quotedAt: number };
   cctp?: {
     sourceDomain: number; destinationDomain: number; sender: string; recipient: string;
@@ -138,6 +144,14 @@ export interface BridgeQuote {
   };
   // Shared execution-refresh guard for direct OFT and Stargate V2/Hydra routes.
   directOft?: { meshKey: string; nativeFee: string };
+  stargate?: {
+    mode: "taxi" | "bus";
+    messaging: `0x${string}`;
+    dstEid: number;
+    assetId: number;
+    receiver: `0x${string}`;
+    minimumAmountSD: string;
+  };
   id: string;
   feeUsd?: string;
   feePercent?: string;
@@ -154,6 +168,7 @@ export interface BridgeQuoteResponse {
   quotes: BridgeQuote[];
   rejectedQuotes?: Array<{
     error?: string;
+    reason?: "ntt_capacity";
   }>;
   tokens?: BridgeToken[];
 }

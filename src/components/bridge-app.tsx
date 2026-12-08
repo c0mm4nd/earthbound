@@ -39,6 +39,7 @@ import {
   type ReactNode,
 } from "react";
 import { useRouter, usePathname, useSearchParams } from "next/navigation";
+import dynamic from "next/dynamic";
 import type {
   BridgeApiProvider,
   BridgeChain,
@@ -72,13 +73,17 @@ import { bridgeTokenKey, ccipTransferKey, supportsCcipPair } from "@/lib/ccip";
 import { nativeConversionTransaction } from "@/lib/ccip-wrapped-native";
 import { ccipAptosStep, inspectAptosSubmission } from "@/lib/ccip-aptos";
 import { assertCcipQuote, executeCcipTransfer } from "@/lib/ccip-execution";
-import { assertCctpQuote, cctpEvm, cctpTransferKey, CCTP_STATE_LABELS, type CctpTransfer } from "@/lib/cctp-evm";
+import { assertCctpQuote, cctpEvm, cctpEvmForKey, cctpTransferKey, CCTP_EVM, CCTP_STATE_LABELS, type CctpTransfer } from "@/lib/cctp-evm";
 import { isStellarCctpRecipient } from "@/lib/stellar-address";
 import { supportsCctpPair, cctpNativeTransferKey, cctpAccountEqual, CCTP_CHAINS } from "@/lib/cctp-catalog";
 import type { CctpNativeTransfer } from "@/lib/cctp-native-lifecycle";
-import { claimCctpTransfer, initiateCctpTransfer, monitorCctpTransfer } from "@/lib/cctp-lifecycle";
+import { claimCctpTransfer, initiateCctpTransfer, monitorCctpTransfer, recoverCctpBurn } from "@/lib/cctp-lifecycle";
 import { buildDirectOftQuote, supportsDirectOftRoute } from "@/lib/direct-oft";
 import { findStargateRoute } from "@/lib/stargate-deployments";
+import { getAdditionalQuoteFees, getReceiveBreakdown } from "@/lib/quote-fees";
+import { WORMHOLE_STATES, supportsWormholePair, wormholeTransferKey, type WormholeTransfer } from "@/lib/wormhole-record";
+import { LARGE_TRANSFER_USD, transferNotionalUsd } from "@/lib/transfer-notional";
+import { bridgeQuoteError, WORMHOLE_QUOTE_UNAVAILABLE } from "@/lib/bridge-quote-error";
 import { useBridgeWallets } from "@/lib/bridge-wallet-hooks";
 import { checkSolanaSubmission, fetchExternalWalletBalance } from "@/lib/bridge-wallets";
 import {
@@ -105,6 +110,7 @@ import { SolanaConfirmationError } from "@/lib/solana-confirmation";
 
 import { EXECUTION_HISTORY_KEY, loadExecutionHistory, mergeExecutionHistory, parseExecutionHistory, recoverExecutionHistory, type ExecutionHistoryItem } from "@/lib/execution-history";
 
+const CctpClaimModal = dynamic(() => import("@/components/cctp-claim-modal").then(mod => mod.CctpClaimModal));
 const NATIVE_TOKEN_ADDRESS = "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee";
 const TRANSFER_TERMINAL_STATUSES = new Set([
   "COMPLETED",
@@ -255,6 +261,8 @@ function shortenAddress(address?: string) {
 function formatTransferStatus(status: string) {
   const labels: Record<string, string> = {
     SOURCE_CONFIRMED: "Source confirmed",
+    BUS_QUEUED: "Bus queued",
+    BUS_DEPARTED: "Bus departed",
     SUBMITTED: "Confirming transaction",
     CONFIRMATION_PENDING: "Awaiting confirmation",
     COMPLETED: "Transfer completed",
@@ -297,6 +305,13 @@ function formatTokenAmount(value: string | undefined, decimals: number, digits =
   }
 
   return `${whole}.${fraction.slice(0, digits)}`.replace(/\.$/, "");
+}
+
+function formatNttCapacity(value: string, decimals: number) {
+  const [whole, fraction] = formatTokenAmount(value, decimals, 8).split(".");
+  const prefix = BigInt(whole).toLocaleString("en-US");
+  const significant = fraction?.replace(/0+$/, "");
+  return significant ? `${prefix}.${significant}` : prefix;
 }
 
 function getBridgeTokenId(token?: Pick<BridgeToken, "address" | "chainKey"> | null) {
@@ -1173,14 +1188,18 @@ function compareQuotes(left: BridgeQuote, right: BridgeQuote) {
 }
 
 function getQuoteRouteKey(quote: BridgeQuote) {
-  return quote.routeSteps.map((step) => step.type).join("|");
+  const steps = quote.routeSteps.map((step) => step.type).join("|");
+  return quote.wormhole ? `${steps}|${quote.wormhole.routeId}` : steps;
 }
 
 function formatRouteType(type: string) {
   const labels: Record<string, string> = {
     DIRECT_OFT: "Direct transfer",
-    DIRECT_STARGATE_V2: "Stargate direct transfer",
+    DIRECT_STARGATE_V2: "Stargate · Taxi",
+    DIRECT_STARGATE_V2_BUS: "Stargate · Bus",
     CCIP: "CCIP",
+    WORMHOLE_WTT: "Wormhole · Token Bridge",
+    WORMHOLE_NTT: "Wormhole · Native Token Transfer",
     CCTP_FAST: "Circle CCTP · Fast",
     CCTP_STANDARD: "Circle CCTP · Standard",
     STARGATE_V2_TAXI: "Fast transfer",
@@ -1229,19 +1248,20 @@ function formatQuoteRouteLabel(quote: BridgeQuote) {
 }
 
 function getQuoteFeeCopy(quote: BridgeQuote) {
-  const singleFeeCopy = getSingleQuoteFeeCopy(quote.fees);
+  const additional = getAdditionalQuoteFees(quote);
+  const singleFeeCopy = getSingleQuoteFeeCopy(additional.fees);
 
   if (singleFeeCopy) {
     return singleFeeCopy;
   }
 
-  const directFee = formatFeeUsd(quote.feeUsd);
+  const directFee = formatFeeUsd(additional.feeUsd);
 
   if (directFee) {
     return directFee;
   }
 
-  return getFeeTotalUsd(quote.fees) ?? quote.fees?.map(fee => getSingleQuoteFeeCopy([fee]) ?? "Unknown").join(" + ") ?? "Unknown";
+  return getFeeTotalUsd(additional.fees) ?? additional.fees?.map(fee => getSingleQuoteFeeCopy([fee]) ?? "Unknown").join(" + ") ?? "Unknown";
 }
 
 function getFeeTotalUsd(fees?: QuoteFee[]) {
@@ -1412,6 +1432,7 @@ function getExecutionPhaseLabel(phase: ExecutionPhase) {
 }
 
 function getExecutionHistoryStatus(item: ExecutionHistoryItem) {
+  if (item.wormhole) return WORMHOLE_STATES[item.wormhole.state];
   if (item.cctpNative) return CCTP_STATE_LABELS[item.cctpNative.state];
   if (item.cctp) return CCTP_STATE_LABELS[item.cctp.state];
   if (item.ccipUnwrap && item.transferStatus === "COMPLETED" && !item.ccipUnwrap.confirmed) return item.ccipUnwrap.hash ? "Unwrap pending" : "Ready to unwrap";
@@ -2322,6 +2343,8 @@ export function BridgeApp() {
   const [allQuotes, setQuotes] = useState<BridgeQuote[]>([]);
   const [quotedRequestKey, setQuotedRequestKey] = useState("");
   const [selectedQuoteRouteKey, setSelectedQuoteRouteKey] = useState<string | null>(null);
+  const [acknowledgedTransfer, setAcknowledgedTransfer] = useState<string | null>(null);
+  const [nttCapacityNotice, setNttCapacityNotice] = useState<string>();
   const [quoteError, setQuoteError] = useState<string | null>(null);
   const [isQuoting, setIsQuoting] = useState(false);
   const [lastQuoteUpdatedAt, setLastQuoteUpdatedAt] = useState<number | null>(null);
@@ -2332,7 +2355,9 @@ export function BridgeApp() {
   const executionHistoryRef = useRef<ExecutionHistoryItem[]>([]);
   const [historyStorageError, setHistoryStorageError] = useState(false);
   const [checkingHistoryId, setCheckingHistoryId] = useState<string | null>(null);
+  const [isCctpClaimOpen, setIsCctpClaimOpen] = useState(false);
   const [cctpRecoveryHash, setCctpRecoveryHash] = useState("");
+  const [wormholeRecovery, setWormholeRecovery] = useState({ id: "", hash: "" });
   const cctpMonitoringRef = useRef(false);
   const cctpPollRef = useRef<() => void>(() => {});
   const cctpPollIndexRef = useRef(0);
@@ -2396,13 +2421,13 @@ export function BridgeApp() {
 
   const chainsQuery = useQuery({
     queryKey: ["bridge", "chains"],
-    queryFn: () => fetchJson<{ chains: BridgeChain[]; warnings?: string[] }>("/api/bridge/chains"),
+    queryFn: () => fetchJson<{ chains: BridgeChain[] }>("/api/bridge/chains"),
     staleTime: 60 * 60 * 1000,
   });
 
   const tokensQuery = useQuery({
     queryKey: ["bridge", "tokens", "catalog"],
-    queryFn: () => fetchJson<{ tokens: BridgeToken[]; warnings?: string[] }>("/api/bridge/tokens"),
+    queryFn: () => fetchJson<{ tokens: BridgeToken[] }>("/api/bridge/tokens"),
     staleTime: 60 * 60 * 1000,
   });
 
@@ -2588,7 +2613,7 @@ export function BridgeApp() {
     queryKey: ["bridge", "tokens", "routes", srcChainKey, srcTokenAddress],
     enabled: Boolean(srcChainKey && srcTokenAddress),
     queryFn: () =>
-      fetchJson<{ tokens: BridgeToken[]; warnings?: string[] }>(
+      fetchJson<{ tokens: BridgeToken[] }>(
         `/api/bridge/tokens?transferrableFromChainKey=${encodeURIComponent(srcChainKey)}&transferrableFromTokenAddress=${encodeURIComponent(srcTokenAddress)}`,
       ),
     staleTime: 5 * 60 * 1000,
@@ -3018,17 +3043,26 @@ export function BridgeApp() {
 
     try {
       const parsedAmount = parseUnits(amountInput || "0", selectedSrcToken.decimals);
+      // viem rounds input that exceeds the source token's decimals. Keep the
+      // Wormhole request floored even when the source token itself has 8 decimals.
+      const [whole, fraction = ""] = (amountInput || "0").split(".");
+      const wormholeAmount = supportsWormholePair(selectedSrcToken, selectedDstToken)
+        ? parseUnits(`${whole || "0"}.${fraction.slice(0, selectedSrcToken.decimals)}`, selectedSrcToken.decimals).toString()
+        : undefined;
 
       if (parsedAmount <= BigInt(0)) {
         return {
           ready: false,
-          reason: "Amount must be greater than zero.",
+          reason: wormholeAmount === "0" && !amountInput.startsWith("-") && /[1-9]/.test(amountInput)
+            ? "The amount is below the smallest unit of the source token."
+            : "Amount must be greater than zero.",
         } as const;
       }
 
       return {
         ready: true,
         reason: null,
+        wormholeAmount,
         payload: {
           provider: bridgeApiProvider,
           srcChainKey: srcChain.chainKey,
@@ -3069,7 +3103,7 @@ export function BridgeApp() {
   ]);
 
   const quoteRequestKey = quoteRequestState.ready
-    ? JSON.stringify([useApiRoutes, quoteRequestState.payload])
+    ? JSON.stringify([useApiRoutes, quoteRequestState.payload, quoteRequestState.wormholeAmount])
     : "";
 
   const quotes = useMemo(() => allQuotes.filter(candidate => passesQuoteSlippage(candidate, maxSlippageBps)), [allQuotes, maxSlippageBps]);
@@ -3368,6 +3402,7 @@ export function BridgeApp() {
       to: Address;
       value?: bigint;
     },
+    assertContext = assertCurrentExecutionContext,
   ) {
     if (chain.chainType !== "EVM") {
       throw new Error("Expected an EVM chain.");
@@ -3380,7 +3415,7 @@ export function BridgeApp() {
       const client = getPublicClient(wagmiConfig, { chainId: chain.chainId });
       if (!client) throw new Error("No RPC configured for the source chain.");
       await client.call({ account: transaction.from, to: transaction.to, data: transaction.data, value: transaction.value ?? BigInt(0) });
-      assertCurrentExecutionContext();
+      assertContext();
       const afterSimulation = getAccount(wagmiConfig);
       if (afterSimulation.address?.toLowerCase() !== transaction.from.toLowerCase() || afterSimulation.chainId !== chain.chainId)
         throw new Error("Wallet account or network changed during simulation. Review the transfer again.");
@@ -3486,6 +3521,26 @@ export function BridgeApp() {
     commitExecutionHistory((current) => current.map((item) => item.id === historyId
       ? { ...item, ...patch, updatedAt: Math.max(Date.now(), item.updatedAt + 1) }
       : item));
+  }
+
+  async function recheckStargateBusHistory(item: ExecutionHistoryItem) {
+    if (!item.stargateBus) return;
+    setCheckingHistoryId(item.id);
+    try {
+      const client = getPublicClient(wagmiConfig, { chainId: item.stargateBus.chainId });
+      if (!client) throw new Error("Configure the source network RPC to check this Bus ticket.");
+      const { checkStargateBusTransfer } = await import("@/lib/stargate-bus");
+      const result = await checkStargateBusTransfer(item.stargateBus, client);
+      const { transfer, ...status } = result;
+      updateExecutionHistoryItem(item.id, { ...status, stargateBus: transfer, error: undefined });
+      setExecutionState(current => current.activeHistoryId === item.id ? { ...current, ...status, error: undefined } : current);
+    } catch (error) {
+      const message = getErrorMessage(error);
+      updateExecutionHistoryItem(item.id, { phase: "pending", error: message, currentStep: "Bus status could not be confirmed. Check again before sending another transfer." });
+      setExecutionState(current => current.activeHistoryId === item.id ? { ...current, phase: "pending", error: message } : current);
+    } finally {
+      setCheckingHistoryId(null);
+    }
   }
 
   async function recheckSolanaHistory(item: ExecutionHistoryItem) {
@@ -3605,6 +3660,81 @@ export function BridgeApp() {
     } finally { setCheckingHistoryId(null); }
   }
 
+  function saveWormholeTransfer(historyId: string, wormhole: WormholeTransfer, durable = false) {
+    const phase = wormhole.state === "complete" ? "success" : wormhole.state === "failed" ? "error" :
+      wormhole.state === "preparing" ? "running" : "pending";
+    const patch = { phase, txHash: wormhole.sourceHash, currentStep: WORMHOLE_STATES[wormhole.state], error: undefined } as const;
+    const explorerUrl = wormhole.sourceHash ? `https://wormholescan.io/#/tx/${encodeURIComponent(wormhole.sourceHash)}` : undefined;
+    const item = executionHistoryRef.current.find(record => record.id === historyId);
+    const received = item && wormhole.actualReceiveAmount && wormhole.destinationDecimals !== undefined
+      ? `${formatTokenAmount(wormhole.actualReceiveAmount, wormhole.destinationDecimals, 8)} ${item.dstTokenSymbol}` : undefined;
+    updateExecutionHistoryItem(historyId, { ...patch, wormhole, explorerUrl, ...(received ? { expectedDstAmount: received } : {}) });
+    setExecutionState(current => current.activeHistoryId === historyId ? { ...current, ...patch, explorerUrl } : current);
+    if (durable) {
+      const saved = parseExecutionHistory(localStorage.getItem(EXECUTION_HISTORY_KEY)).find(item => item.id === historyId);
+      if (JSON.stringify(saved?.wormhole) !== JSON.stringify(wormhole)) throw new Error("Enable browser storage before submitting a Wormhole transaction.");
+    }
+  }
+
+  async function runWormholeTransfer(historyId: string, transfer: WormholeTransfer, action: "send" | "claim", chain: BridgeChain, payer: string) {
+    const { executeWormhole, wormholeWalletEqual } = await import("@/lib/wormhole-client");
+    const assertContext = () => {
+      const wallet = chain.chainType === "EVM" ? getAccount(wagmiConfig).address : nativeWalletSessionsRef.current[chain.chainType]?.address;
+      if (action === "send") assertCurrentExecutionContext();
+      if (!wallet || !wormholeWalletEqual(wallet, payer) ||
+          chain.chainType === "EVM" && getAccount(wagmiConfig).chainId !== chain.chainId) throw new Error("Wormhole wallet or network changed.");
+    };
+    if (chain.chainType === "EVM" && getAccount(wagmiConfig).chainId !== chain.chainId) await switchEvmChain(chain);
+    await executeWormhole(transfer, action, payer, chain, {
+      assertContext, persist: next => saveWormholeTransfer(historyId, next, true),
+      submit: async (step, submitted, prerequisite) => {
+        assertContext();
+        if (chain.chainType === "EVM") {
+          const tx = step.transaction.encoded;
+          if (!tx.to || !tx.data) throw new Error("Missing Wormhole EVM transaction data.");
+          const hash = await sendEvmTransactionForChain(chain, { from: payer as Address, to: tx.to as Address,
+            data: tx.data, value: BigInt(tx.value ?? "0") }, assertContext);
+          submitted(hash);
+          return prerequisite ? waitForEvmTransaction(chain, hash) : hash;
+        }
+        return bridgeWallets.executeUserSteps(chain.chainType, [step], payer, result => submitted(result.signature), {
+          beforeSign: assertContext, submitted,
+        });
+      },
+    });
+  }
+
+  async function handleWormholeHistory(item: ExecutionHistoryItem, action: "check" | "claim" | "recover") {
+    if (!item.wormhole || executionLockRef.current || checkingHistoryId !== null) return;
+    executionLockRef.current = true;
+    setCheckingHistoryId(item.id);
+    try {
+      const { requestWormhole } = await import("@/lib/wormhole-client");
+      let transfer = executionHistoryRef.current.find(current => current.id === item.id)?.wormhole ?? item.wormhole;
+      if (action === "recover") {
+        const hash = wormholeRecovery.id === item.id ? wormholeRecovery.hash.trim() : "";
+        if (!/^(?:0x[\da-f]{64}|[1-9A-HJ-NP-Za-km-z]{32,88})$/i.test(hash)) throw new Error("Enter the transaction hash from wallet activity.");
+        transfer = { ...transfer, ...(transfer.state === "claim_pending" ? { claimHash: hash } : { sourceHash: hash, state: "source_pending" }) };
+      }
+      const result = await requestWormhole<WormholeTransfer>("check", transfer);
+      saveWormholeTransfer(item.id, result);
+      if (action === "recover") setWormholeRecovery({ id: "", hash: "" });
+      if (action !== "claim" || result.state !== "claim_ready") return;
+      const chain = chainByKey.get(result.dstChainKey);
+      if (!chain) throw new Error("Wormhole destination network is unavailable.");
+      const payer = chain.chainType === "EVM" ? getAccount(wagmiConfig).address : nativeWalletSessionsRef.current[chain.chainType]?.address;
+      if (!payer) throw new Error(`Connect a ${chain.name} wallet to claim the transfer.`);
+      await runWormholeTransfer(item.id, result, "claim", chain, payer);
+      const current = executionHistoryRef.current.find(record => record.id === item.id)?.wormhole;
+      if (current) saveWormholeTransfer(item.id, await requestWormhole<WormholeTransfer>("check", current));
+    } catch (error) {
+      updateExecutionHistoryItem(item.id, { error: getErrorMessage(error) });
+    } finally {
+      executionLockRef.current = false;
+      setCheckingHistoryId(null);
+    }
+  }
+
   function cctpClient(domain: number) {
     const config = cctpEvm(domain);
     const client = getPublicClient(wagmiConfig, { chainId: config.chainId });
@@ -3688,7 +3818,7 @@ export function BridgeApp() {
     cctpMonitoringRef.current = true;
     if (!background) setCheckingHistoryId(item.id);
     try {
-      let transfer = item.cctp;
+      let transfer = executionHistoryRef.current.find(current => current.id === item.id)?.cctp ?? item.cctp;
       if (action === "recover") {
         const hash = cctpRecoveryHash.trim();
         if (!/^0x[\da-f]{64}$/i.test(hash)) throw new Error("Enter the transaction hash from your wallet activity.");
@@ -3707,19 +3837,18 @@ export function BridgeApp() {
         return;
       }
       if (action !== "claim" || !result.proof || transfer.state !== "ready") return;
-      const config = cctpEvm(transfer.destinationDomain), chain = chainByKey.get(config.chainKey);
-      if (!chain || chain.chainId !== config.chainId) throw new Error("Destination network is unavailable.");
+      const destinationChainId = cctpEvm(transfer.destinationDomain).chainId as SupportedChainId;
       const payer = getAccount(wagmiConfig).address;
       if (!payer) throw new Error("Connect an EVM wallet to claim. It will pay destination gas.");
       executionLockRef.current = true;
-      await switchEvmChain(chain);
+      if (getAccount(wagmiConfig).chainId !== destinationChainId) await switchChainAsync({ chainId: destinationChainId });
       await claimCctpTransfer(transfer, result.proof, {
         destination, account: payer,
         assertContext: () => {
           const current = getAccount(wagmiConfig);
-          if (current.address?.toLowerCase() !== payer.toLowerCase() || current.chainId !== chain.chainId) throw new Error("Wallet or network changed before claiming.");
+          if (current.address?.toLowerCase() !== payer.toLowerCase() || current.chainId !== destinationChainId) throw new Error("Wallet or network changed before claiming.");
         },
-        send: tx => sendEvmTransactionForChain(chain, { ...tx, from: payer }),
+        send: tx => sendTransaction(wagmiConfig, { ...tx, account: payer, chainId: destinationChainId }),
         persist: next => saveCctpTransfer(item.id, next, true),
       });
     } catch (error) {
@@ -3729,6 +3858,39 @@ export function BridgeApp() {
       if (action === "claim") executionLockRef.current = false;
       if (!background) setCheckingHistoryId(null);
     }
+  }
+
+  async function lookupManualCctp(sourceDomain: number, burnHash: Hex, createdAt: number) {
+    const matches = (item: ExecutionHistoryItem) => item.cctp?.sourceDomain === sourceDomain && item.cctp.burnHash?.toLowerCase() === burnHash;
+    let item = executionHistoryRef.current.find(matches);
+    if (!item) {
+      const source = cctpEvm(sourceDomain);
+      const transfer = await recoverCctpBurn(sourceDomain, burnHash, cctpClient(sourceDomain));
+      const destination = cctpEvm(transfer.destinationDomain);
+      const id = `cctp:${sourceDomain}:${burnHash}`;
+      const explorer = wagmiConfig.chains.find(chain => chain.id === source.chainId)?.blockExplorers?.default.url;
+      const imported: ExecutionHistoryItem = {
+        id, quoteId: id, phase: "pending", createdAt, updatedAt: createdAt,
+        routeLabel: "Circle CCTP", cctp: transfer, txHash: burnHash,
+        transferStatus: "PENDING", currentStep: CCTP_STATE_LABELS[transfer.state],
+        srcChainName: source.name, dstChainName: destination.name, srcTokenSymbol: "USDC", dstTokenSymbol: "USDC",
+        srcAmount: formatUnits(BigInt(transfer.amount), source.decimals),
+        expectedDstAmount: formatUnits(BigInt(transfer.amount) - BigInt(transfer.maxFee), destination.decimals),
+        destinationAddress: transfer.recipient,
+        explorerUrl: explorer ? `${explorer.replace(/\/$/, "")}/tx/${burnHash}` : undefined,
+      };
+      commitExecutionHistory(current => current.some(matches) ? current : [imported, ...current]);
+      item = executionHistoryRef.current.find(matches) ?? imported;
+    }
+    await handleCctpHistory(item);
+    return item.id;
+  }
+
+  async function actOnManualCctp(id: string, action: "check" | "claim" | "renew") {
+    if (cctpMonitoringRef.current || executionLockRef.current) throw new Error("Another transfer check is in progress. Try again in a moment.");
+    const item = executionHistoryRef.current.find(current => current.id === id);
+    if (!item?.cctp) throw new Error("Look up the source transaction again.");
+    await handleCctpHistory(item, action);
   }
 
   useEffect(() => {
@@ -4342,7 +4504,7 @@ export function BridgeApp() {
     setIsQuoting(false);
   }, [amountInput, destinationAddress, dstChainKey, dstTokenAddress, srcChainKey, srcTokenAddress, bridgeApiProvider, sourceWalletAddress, activeExternalWalletSession?.walletId, evmConnector?.uid, useApiRoutes]);
 
-  async function requestDirectQuote(simulate = false) {
+  async function requestDirectQuote(simulate = false, stargateMode: "taxi" | "bus" = "taxi") {
     if (!quoteRequestState.ready || !srcChain || !dstChain || !selectedSrcToken || !selectedDstToken) {
       throw new Error("Select tokens and enter a valid amount and recipient.");
     }
@@ -4358,13 +4520,14 @@ export function BridgeApp() {
       contractAddresses: selectedSrcToken.address,
       chainNames: `${srcChain.chainKey},${dstChain.chainKey}`,
     });
-    const metadata = findStargateRoute(srcChain, dstChain, selectedSrcToken, selectedDstToken) ? {} : await queryClient.fetchQuery({
-      queryKey: ["bridge", "direct-oft-metadata", params.toString()],
-      queryFn: () => fetchJson<LayerZeroOftListResponse>(`/api/bridge/oft-list?${params}`),
-      staleTime: 60_000,
-    });
     return buildDirectOftQuote({
-      metadata, srcChain, dstChain, srcToken: selectedSrcToken, dstToken: selectedDstToken,
+      stargateMode,
+      srcChain, dstChain, srcToken: selectedSrcToken, dstToken: selectedDstToken,
+      fetchMetadata: () => queryClient.fetchQuery({
+        queryKey: ["bridge", "direct-oft-metadata", params.toString()],
+        queryFn: () => fetchJson<LayerZeroOftListResponse>(`/api/bridge/oft-list?${params}`),
+        staleTime: 60_000,
+      }),
       amount: BigInt(quoteRequestState.payload.amount),
       from: sourceWalletAddress, to: destinationAddress,
       solanaRpcUrl: rpcConfig.solana?.[0], simulate,
@@ -4388,6 +4551,7 @@ export function BridgeApp() {
         method: "POST",
         body: JSON.stringify({ ...quoteRequestState.payload, provider: "stargate" }),
       }),
+      fetchDiscoverySteps: (quoteId) => buildUserSteps(quoteId, "stargate"),
       read: async <T,>({ chain, ...params }: Parameters<typeof readEvmContractForChain>[0]) => {
         try {
           return await readContract(wagmiConfig, { ...params, chainId: chain.chainId }) as T;
@@ -4436,11 +4600,24 @@ export function BridgeApp() {
             body: JSON.stringify(quoteRequestState.payload),
           }),
       });
+      if (supportsExistingRoute && !useApiRoutes && srcChain && dstChain && selectedSrcToken && selectedDstToken &&
+          findStargateRoute(srcChain, dstChain, selectedSrcToken, selectedDstToken)) requests.push({
+        label: "Stargate Bus",
+        result: requestDirectQuote(false, "bus").then(direct => ({ quotes: [direct] })),
+      });
       if (supportsCcipPair(selectedSrcToken, selectedDstToken)) requests.push({
         label: "CCIP",
         result: fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
           method: "POST", body: JSON.stringify({ ...quoteRequestState.payload, provider: "ccip" }),
         }),
+      });
+      if (quoteRequestState.wormholeAmount !== undefined) requests.push({
+        label: "Wormhole",
+        result: quoteRequestState.wormholeAmount === "0"
+          ? Promise.resolve({ quotes: [], rejectedQuotes: [{ error: "The amount is below the smallest unit of the source token." }] })
+          : fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
+              method: "POST", body: JSON.stringify({ ...quoteRequestState.payload, provider: "wormhole", amount: quoteRequestState.wormholeAmount }),
+            }),
       });
       if (supportsCctpPair(selectedSrcToken, selectedDstToken)) requests.push({
         label: "Circle CCTP",
@@ -4452,10 +4629,17 @@ export function BridgeApp() {
       const warnings: string[] = [];
       const quoteResponse: BridgeQuoteResponse = { quotes: [], rejectedQuotes: [] };
       results.forEach((result, index) => {
+        const { label } = requests[index];
+        const fallback = label === "Wormhole" ? WORMHOLE_QUOTE_UNAVAILABLE : undefined;
         if (result.status === "fulfilled") {
           quoteResponse.quotes.push(...result.value.quotes);
-          if (!result.value.quotes.length) warnings.push(`${requests[index].label}: ${result.value.rejectedQuotes?.[0]?.error ?? "No quote available."}`);
-        } else warnings.push(`${requests[index].label}: ${getErrorMessage(result.reason)}`);
+          if (!result.value.quotes.length) {
+            const rejected = result.value.rejectedQuotes?.[0];
+            const copy = rejected?.reason === "ntt_capacity" && rejected.error
+              ? rejected.error : bridgeQuoteError(rejected?.error ?? "No quote available.", fallback);
+            warnings.push(`${label}: ${copy}`);
+          }
+        } else warnings.push(`${label}: ${bridgeQuoteError(result.reason, fallback)}`);
       });
       quoteResponse.rejectedQuotes = warnings.map(error => ({ error }));
 
@@ -4473,6 +4657,10 @@ export function BridgeApp() {
 
       setQuotes(nextQuotes);
       setQuotedRequestKey(quoteRequestKey);
+      const wormholeResult = results[requests.findIndex(request => request.label === "Wormhole")];
+      setNttCapacityNotice(wormholeResult?.status === "fulfilled"
+        ? wormholeResult.value.rejectedQuotes?.find(rejection => rejection.reason === "ntt_capacity")?.error
+        : undefined);
       setSelectedQuoteRouteKey((current) => {
         if (current && nextQuotes.some((candidate) => getQuoteRouteKey(candidate) === current)) {
           return current;
@@ -4567,12 +4755,28 @@ export function BridgeApp() {
   const currentCcipTransferKey = quoteRequestState.ready && sourceWalletAddress ? ccipTransferKey(quoteRequestState.payload, sourceWalletAddress) : undefined;
   const unresolvedSubmittedTransfer = executionHistory.find(item =>
     ((item.ccipWrap?.hash && !item.ccipSubmission) || item.phase === "pending" || item.phase === "running") &&
-    (((item.ccipSubmission || item.ccipWrap?.hash) && item.ccipTransferKey === currentCcipTransferKey) || (item.solanaSubmission && item.executionKey === executionContext)));
+    (((item.ccipSubmission || item.ccipWrap?.hash) && item.ccipTransferKey === currentCcipTransferKey) || ((item.solanaSubmission || item.stargateBus) && item.executionKey === executionContext)));
   const unresolvedNativeCctpTransfer = quote?.cctpNative && executionHistory.find(item => item.cctpNative &&
     !["complete", "failed", "preparing"].includes(item.cctpNative.state) && cctpNativeTransferKey(item.cctpNative) === cctpNativeTransferKey(quote.cctpNative!));
   const unresolvedCctpTransfer = unresolvedNativeCctpTransfer || quote?.cctp && executionHistory.find(item => item.cctp &&
     !["complete", "failed", "preparing"].includes(item.cctp.state) &&
     cctpTransferKey(item.cctp) === cctpTransferKey({ ...quote.cctp!, amount: quote.srcAmount, state: "preparing" }));
+  const unresolvedWormholeTransfer = quote?.wormhole && executionHistory.some(item => item.wormhole &&
+    !["complete", "failed", "preparing"].includes(item.wormhole.state) && wormholeTransferKey(item.wormhole) === wormholeTransferKey(quote.wormhole!));
+  const wormholeAmountAdjusted = quote?.wormhole && selectedSrcToken &&
+    (quote.wormhole.requestedAmount !== undefined || /[1-9]/.test((amountInput.split(".")[1] ?? "").slice(selectedSrcToken.decimals)));
+  const governor = quote?.wormholeGovernor;
+  const governorWarning = governor?.status === "large_transfer"
+    ? `Wormhole Governor may hold this transfer for approximately 24 hours before attestation. The estimated value meets the ${formatFeeUsd(governor.limitUsd)} single-transfer threshold.`
+    : governor?.status === "outflow_limit"
+      ? `Wormhole Governor may queue this transfer until the source chain has enough outflow capacity. Reported remaining capacity is ${formatFeeUsd(governor.limitUsd)}.`
+      : null;
+  const quotedNotional = governor && "notionalUsd" in governor ? governor.notionalUsd : undefined;
+  const transferValue = quotedNotional ?? (quote && selectedSrcToken ? transferNotionalUsd(quote.srcAmount, selectedSrcToken) : undefined);
+  const isLargeTransfer = transferValue !== undefined && transferValue >= LARGE_TRANSFER_USD;
+  const transferReviewKey = quote && (governorWarning || isLargeTransfer)
+    ? JSON.stringify([quoteRequestKey, getQuoteRouteKey(quote), quote.srcAmount, governorWarning ? governor?.status : null, isLargeTransfer])
+    : null;
   const executionContextRef = useRef(executionContext);
   useEffect(() => { executionContextRef.current = executionContext; }, [executionContext]);
   function assertCurrentExecutionContext() {
@@ -4585,13 +4789,15 @@ export function BridgeApp() {
       return;
     }
 
-    if (executionLockRef.current) return;
-    if (unresolvedSubmittedTransfer || unresolvedCctpTransfer || cctpMonitoringRef.current) {
+    if (executionLockRef.current || (transferReviewKey !== null && acknowledgedTransfer !== transferReviewKey)) return;
+    if (unresolvedSubmittedTransfer || unresolvedCctpTransfer || unresolvedWormholeTransfer || cctpMonitoringRef.current) {
       pushExecutionNotification({ tone: "neutral", title: "Transaction already submitted", message: "Use Check status in Transfers before sending this transfer again." });
       return;
     }
     executionLockRef.current = true;
+    setAcknowledgedTransfer(null);
     const historyId = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const amountDigits = quote.wormhole ? 8 : 6;
     const initialHistoryItem: ExecutionHistoryItem = {
       id: historyId,
       quoteId: quote.id,
@@ -4611,11 +4817,11 @@ export function BridgeApp() {
       dstTokenSymbol: selectedDstTokenSymbol,
       srcTokenIconUrl: selectedSrcTokenIconUrl,
       dstTokenIconUrl: selectedDstTokenIconUrl,
-      srcAmount: `${formatTokenAmount(quote.srcAmount, selectedSrcToken.decimals)} ${selectedSrcTokenSymbol}`,
-      expectedDstAmount: `${formatTokenAmount(quote.dstAmount, selectedDstToken.decimals)} ${selectedDstTokenSymbol}`,
+      srcAmount: `${formatTokenAmount(quote.srcAmount, selectedSrcToken.decimals, amountDigits)} ${selectedSrcTokenSymbol}`,
+      expectedDstAmount: `${formatTokenAmount(quote.dstAmount, selectedDstToken.decimals, amountDigits)} ${selectedDstTokenSymbol}`,
       minimumDstAmount:
         quote.provider !== "ccip" && quote.dstAmountMin && selectedDstToken
-          ? `${formatTokenAmount(quote.dstAmountMin, selectedDstToken.decimals)} ${selectedDstTokenSymbol}`
+          ? `${formatTokenAmount(quote.dstAmountMin, selectedDstToken.decimals, amountDigits)} ${selectedDstTokenSymbol}`
           : null,
       destinationAddress,
       currentStep: "Preparing execution",
@@ -4634,6 +4840,17 @@ export function BridgeApp() {
 
     try {
       let lastTxHash: string | undefined;
+      if (quote.provider === "wormhole") {
+        const { bindWormholeQuote } = await import("@/lib/wormhole-client");
+        if (quoteRequestState.wormholeAmount === undefined) throw new Error("Request a Wormhole quote before sending.");
+        const transfer = bindWormholeQuote(quote, { ...quoteRequestState.payload, amount: quoteRequestState.wormholeAmount },
+          selectedSrcToken.decimals, selectedDstToken.decimals);
+        if (!sourceWalletAddress) throw new Error("Connect the source wallet.");
+        saveWormholeTransfer(historyId, transfer, true);
+        await runWormholeTransfer(historyId, transfer, "send", srcChain, sourceWalletAddress);
+        pushExecutionNotification({ tone: "neutral", title: "Wormhole transfer submitted", message: "Check Transfers for the attestation and destination claim." });
+        return;
+      }
       if (quote.provider === "cctp" && quote.cctpNative) {
         const { assertNativeCctpQuote, executeNativeCctp } = await import("@/lib/cctp-native-client");
         const transfer = assertNativeCctpQuote(quote, quoteRequestState.payload);
@@ -4797,10 +5014,10 @@ export function BridgeApp() {
         void nativeBalanceQuery.refetch();
         return;
       }
-      const isDirectOft = quote.routeSteps.some((step) => step.type === "DIRECT_OFT" || step.type === "DIRECT_STARGATE_V2");
+      const isDirectOft = quote.routeSteps.some((step) => step.type === "DIRECT_OFT" || step.type === "DIRECT_STARGATE_V2" || step.type === "DIRECT_STARGATE_V2_BUS");
       const refreshDirectQuote = async () => {
         assertCurrentExecutionContext();
-        const fresh = await requestDirectQuote(true);
+        const fresh = await requestDirectQuote(true, quote.stargate?.mode ?? "taxi");
         if (!fresh.directOft || !quote.directOft ||
             BigInt(fresh.dstAmount) < BigInt(quote.dstAmountMin ?? quote.dstAmount) ||
             BigInt(fresh.directOft.nativeFee) > BigInt(quote.directOft.nativeFee) ||
@@ -4873,6 +5090,10 @@ export function BridgeApp() {
               gas: payload.gasLimit ? BigInt(payload.gasLimit) : undefined,
             });
 
+            const bus = quote.stargate?.mode === "bus" && index === resolvedUserSteps.length - 1 ? {
+              ...quote.stargate, chainKey: srcChain.chainKey, chainId: srcChain.chainId, transactionHash: hash,
+            } : undefined;
+
             lastTxHash = hash;
             setExecutionState((current) => ({
               ...current,
@@ -4880,6 +5101,7 @@ export function BridgeApp() {
             }));
             updateExecutionHistoryItem(historyId, {
               txHash: hash,
+              ...(bus ? { stargateBus: bus, transferStatus: "CONFIRMATION_PENDING" } : {}),
               currentStep: "Transaction submitted",
             });
             pushExecutionNotification({
@@ -4893,6 +5115,7 @@ export function BridgeApp() {
             setExecutionState((current) => ({ ...current, txHash: confirmedHash }));
             updateExecutionHistoryItem(historyId, {
               txHash: confirmedHash,
+              ...(bus ? { stargateBus: { ...bus, transactionHash: confirmedHash } } : {}),
               currentStep: "Transaction confirmed",
             });
             pushExecutionNotification({
@@ -5011,6 +5234,15 @@ export function BridgeApp() {
       }
 
       if (isDirectOft) {
+        if (quote.stargate?.mode === "bus") {
+          const submitted = executionHistoryRef.current.find(item => item.id === historyId);
+          if (!submitted?.stargateBus) throw new Error("Bus transaction record is missing. Check wallet activity before sending again.");
+          await recheckStargateBusHistory(submitted);
+          pushExecutionNotification({ tone: "neutral", title: "Stargate Bus submitted", message: "Follow the ticket and batch departure in Transfers." });
+          void erc20BalanceQuery.refetch();
+          void nativeBalanceQuery.refetch();
+          return;
+        }
         const explorerUrl = getLayerZeroScanUrl(lastTxHash);
         setExecutionState({ phase: "success", activeHistoryId: historyId, txHash: lastTxHash, transferStatus: "SOURCE_CONFIRMED", explorerUrl });
         updateExecutionHistoryItem(historyId, {
@@ -5108,6 +5340,17 @@ export function BridgeApp() {
     } catch (error) {
       const errorMessage = getErrorMessage(error);
       const ccipRecord = executionHistoryRef.current.find(item => item.id === historyId);
+      if (ccipRecord?.wormhole) {
+        const phase = ccipRecord.wormhole.state === "preparing" ? "error" : "pending";
+        updateExecutionHistoryItem(historyId, { phase, error: errorMessage });
+        setExecutionState(current => ({ ...current, phase, error: errorMessage }));
+        return;
+      }
+      if (ccipRecord?.stargateBus) {
+        updateExecutionHistoryItem(historyId, { phase: "pending", error: errorMessage, currentStep: "Bus transaction submitted. Check status before sending again." });
+        setExecutionState(current => ({ ...current, phase: "pending", error: errorMessage }));
+        return;
+      }
       if (ccipRecord?.cctp || ccipRecord?.cctpNative) {
         const pending = !["preparing", "failed"].includes((ccipRecord.cctpNative ?? ccipRecord.cctp)!.state);
         updateExecutionHistoryItem(historyId, { phase: pending ? "pending" : "error", error: errorMessage });
@@ -5470,7 +5713,7 @@ export function BridgeApp() {
   const quoteReady = Boolean(quote && selectedSrcToken && selectedDstToken);
   const destinationPreviewAmount =
     quote && selectedDstToken
-      ? formatTokenAmount(quote.dstAmount, selectedDstToken.decimals)
+      ? formatTokenAmount(quote.dstAmount, selectedDstToken.decimals, quote.wormhole ? 8 : 6)
       : "0.00";
   const customOftDestinationPreviewAmount = amountInput.trim() || "0.00";
   const refreshCountdownSeconds =
@@ -5483,6 +5726,8 @@ export function BridgeApp() {
     (!quote?.cctp || (sourceChainHasConfiguredWallet && wagmiConfig.chains.some(c => c.id === cctpEvm(quote.cctp!.destinationDomain).chainId))) &&
     !unresolvedSubmittedTransfer &&
     !unresolvedCctpTransfer &&
+    !unresolvedWormholeTransfer &&
+    (transferReviewKey === null || acknowledgedTransfer === transferReviewKey) &&
     !isQuoting &&
     !quoteError &&
     executionState.phase !== "running" &&
@@ -5568,6 +5813,10 @@ export function BridgeApp() {
             </a>
           </div>
           <div className="ml-auto flex items-center gap-2">
+            <button type="button" onClick={() => setIsCctpClaimOpen(true)} className={ICON_BUTTON_CLASS}
+              aria-label="Open Circle CCTP claim" aria-haspopup="dialog" title="Circle CCTP">
+              <ProtocolIcon provider="cctp" />
+            </button>
             <a
               href={GITHUB_REPOSITORY_URL}
               target="_blank"
@@ -5684,6 +5933,11 @@ export function BridgeApp() {
                               balanceCopy
                             )}
                           </p>
+                          {wormholeAmountAdjusted && quote && selectedSrcToken ? (
+                            <p className="mt-1 text-xs text-[var(--muted)]" role="status">
+                              Sends {formatUnits(BigInt(quote.srcAmount), selectedSrcToken.decimals)} {selectedSrcTokenSymbol}. The remainder stays in your wallet.
+                            </p>
+                          ) : null}
                         </div>
                       </label>
                     </div>
@@ -5753,14 +6007,41 @@ export function BridgeApp() {
                 </div>
 
                 {quoteError || providerNoticeCopy || executionCapabilityCopy ? (
-                  <div className="mt-3 rounded-[1.25rem] border border-white/18 bg-white/[0.04] px-4 py-3 text-sm text-white">
-                    <p>{quoteError ?? providerNoticeCopy ?? executionCapabilityCopy}</p>
+                  <div className="mt-3 min-w-0 rounded-xl border border-white/18 bg-white/[0.04] px-3 py-2 text-xs leading-5 text-white">
+                    <p className="max-h-16 overflow-y-auto [overflow-wrap:anywhere]" role={quoteError ? "status" : undefined}>{quoteError ?? providerNoticeCopy ?? executionCapabilityCopy}</p>
                     {!useApiRoutes && quoteError?.includes("Enable API routes") ? (
                       <button type="button" onClick={() => setIsRpcSettingsOpen(true)} className="mt-2 rounded-full border border-white/20 px-3 py-2 text-xs hover:bg-white/10">Open settings to enable third-party quotes</button>
                     ) : null}
                   </div>
                 ) : null}
-
+                {!isCustomOftSource && quote && quotedRequestKey === quoteRequestKey && nttCapacityNotice ? (
+                  <p className="mt-3 text-xs leading-5 text-amber-200">Wormhole NTT: {nttCapacityNotice}</p>
+                ) : null}
+                {!isCustomOftSource && quote?.wormhole?.protocol === "ntt" && quote.wormholeNttCapacity && srcChain && dstChain && selectedSrcToken && selectedDstToken ? (
+                  <div className="mt-3 rounded-xl border border-white/12 px-4 py-3 text-xs">
+                    <p className="font-medium text-white">NTT capacity at quote time</p>
+                    <dl className="mt-2 grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1">
+                      <dt className="text-[var(--muted)]">{srcChain.name} outbound</dt>
+                      <dd className="text-right tabular-nums">{formatNttCapacity(quote.wormholeNttCapacity.sourceOutbound, selectedSrcToken.decimals)} {selectedSrcToken.symbol}</dd>
+                      <dt className="text-[var(--muted)]">{dstChain.name} inbound from {srcChain.name}</dt>
+                      <dd className="text-right tabular-nums">{formatNttCapacity(quote.wormholeNttCapacity.destinationInbound, selectedDstToken.decimals)} {selectedDstToken.symbol}</dd>
+                    </dl>
+                  </div>
+                ) : null}
+                {!isCustomOftSource && (transferReviewKey || governor?.status === "unavailable") ? (
+                  <div className="mt-3 space-y-2 rounded-xl border border-amber-300/30 bg-amber-300/10 px-4 py-3 text-xs leading-5 text-amber-100">
+                    {isLargeTransfer ? <p><strong>Large transfer.</strong> Estimated value {formatFeeUsd(transferValue)}. Verify the recipient, network, and amount before signing.</p> : null}
+                    {governorWarning ? <p>{governorWarning}</p> : null}
+                    {governor?.status === "unavailable" ? <p>Wormhole Governor limits are temporarily unavailable. Check Transfers for any delay after sending.</p> : null}
+                    {transferReviewKey ? (
+                      <label className="flex w-fit cursor-pointer items-start gap-2 font-medium">
+                        <input type="checkbox" className="mt-1" checked={acknowledgedTransfer === transferReviewKey}
+                          onChange={event => setAcknowledgedTransfer(event.target.checked ? transferReviewKey : null)} />
+                        <span>I reviewed the amount, destination and notices above.</span>
+                      </label>
+                    ) : null}
+                  </div>
+                ) : null}
                 {!isCustomOftSource && quote?.ccip?.wrapping ? (
                   <p className="mt-3 text-xs text-[var(--muted)]">{quote.ccip.wrapping.source ? "Wrap the native amount, approve, then send with CCIP. Each step needs wallet confirmation. " : ""}{quote.ccip.wrapping.destination ? "Wrapped tokens arrive first. Select Unwrap in Transfers with the destination wallet to receive native tokens; destination gas is required." : "The destination receives the selected wrapped token."}{(quote.ccip.wrapping.source && srcChain?.chainId === 964) || (quote.ccip.wrapping.destination && dstChain?.chainId === 964) ? " TAO uses a root staking vault: at least 0.002 TAO to wrap, 0.01 TAO to unwrap, with exact minimum output enforced." : ""}</p>
                 ) : null}
@@ -5770,9 +6051,13 @@ export function BridgeApp() {
                 {!isCustomOftSource && quote?.provider === "ccip" ? (
                   <p className="mt-3 text-xs text-[var(--muted)]">{sourceChainUsesEvmWallet ? "Send with CCIP from your wallet. The displayed fee includes a 1% ceiling; only the current fee is sent. Source network gas is additional." : "Send with CCIP from your wallet. The fee estimate includes a 1% buffer; the router charges the fee at execution. Source network gas is additional."}</p>
                 ) : null}
-                {[...new Set([...(chainsQuery.data?.warnings ?? []), ...(tokensQuery.data?.warnings ?? []), ...(routeTokensQuery.data?.warnings ?? [])])].map(warning => (
-                  <p key={warning} role="status" className="mt-2 text-xs text-amber-200/80">{warning}</p>
-                ))}
+                {chainsQuery.isError && !chainsQuery.data ? (
+                  <p className="mt-2 text-xs text-amber-200">Could not load networks. <button type="button" className="underline" onClick={() => void chainsQuery.refetch()}>Retry loading networks</button></p>
+                ) : !isCustomOftSource && tokensQuery.isError && !tokensQuery.data ? (
+                  <p className="mt-2 text-xs text-amber-200">Could not load source tokens. <button type="button" className="underline" onClick={() => void tokensQuery.refetch()}>Retry loading tokens</button></p>
+                ) : !isCustomOftSource && srcChainKey && srcTokenAddress && routeTokensQuery.isError && !routeTokensQuery.data ? (
+                  <p className="mt-2 text-xs text-amber-200">Could not load destinations for {selectedSrcToken?.symbol ?? "this token"}. <button type="button" className="underline" onClick={() => void routeTokensQuery.refetch()}>Retry loading destinations</button></p>
+                ) : null}
 
                 <div className="bridge-transfer-footer mt-2 grid grid-cols-[minmax(0,1fr)_auto] items-end gap-x-3 gap-y-2 rounded-[1.15rem] border border-white/10 bg-white/[0.03] px-3 py-2 sm:grid-cols-[minmax(0,1fr)_auto_auto]">
                   <div className="col-span-full min-w-0 space-y-1 sm:col-span-1">
@@ -5885,6 +6170,7 @@ export function BridgeApp() {
                       const routeKey = getQuoteRouteKey(candidate);
                       const isSelected = routeKey === getQuoteRouteKey(quote);
                       const isBest = routeKey === bestQuoteRouteKey;
+                      const receiveBreakdown = getReceiveBreakdown(candidate, selectedDstToken.decimals);
 
                       return (
                         <button
@@ -5908,10 +6194,15 @@ export function BridgeApp() {
                                   isSelected ? "text-black/66" : "text-[var(--muted)]"
                                 }`}
                               >
-                                {formatQuoteEstimate(candidate.duration?.estimated)} · Fee{" "}
+                                {formatQuoteEstimate(candidate.duration?.estimated)} · {candidate.wormhole ? "Message fee" : "Fee"}{" "}
                                 {getQuoteFeeCopy(candidate)}
                               </p>
+                              {candidate.stargate?.mode === "bus" ? <p className={`mt-1 text-xs ${isSelected ? "text-black/66" : "text-[var(--muted)]"}`}>Queues for batch departure. Arrival time is not fixed; follow your ticket in Transfers.</p> : null}
                               {candidate.cctp || candidate.cctpNative ? <p className={`mt-1 text-xs ${isSelected ? "text-black/66" : "text-[var(--muted)]"}`}>Claim in Transfers after confirmation. Gas is paid separately on both chains.</p> : null}
+                              {candidate.wormhole ? <p className={`mt-1 text-xs ${isSelected ? "text-black/66" : "text-[var(--muted)]"}`}>Claim in Transfers after attestation. Gas is paid separately on both chains.</p> : null}
+                              {candidate.wormholeGovernor?.status === "large_transfer" || candidate.wormholeGovernor?.status === "outflow_limit" ? (
+                                <p className={`mt-1 text-xs font-medium ${isSelected ? "text-amber-800" : "text-amber-200"}`}>Possible Wormhole Governor hold</p>
+                              ) : null}
                             </div>
                             <div className="flex shrink-0 gap-2">
                               {isBest ? (
@@ -5944,12 +6235,21 @@ export function BridgeApp() {
                                   Receive
                                 </p>
                               </div>
-                              <p className="mt-1 text-base font-medium tracking-[-0.03em]">
+                              <p className="mt-1 flex flex-wrap items-baseline gap-x-1 text-base font-medium tracking-[-0.03em]">
+                                {receiveBreakdown ? (
+                                  <>
+                                    <span>{formatTokenAmount(receiveBreakdown.principal, selectedDstToken.decimals, selectedDstToken.decimals)}</span>
+                                    <small className={`text-xs font-normal ${isSelected ? "text-black/66" : "text-[var(--muted)]"}`}>
+                                      {receiveBreakdown.reward ? "+" : "−"} {formatTokenAmount(receiveBreakdown.fee, selectedDstToken.decimals, selectedDstToken.decimals)} {receiveBreakdown.reward ? "reward" : "fee"}
+                                    </small>
+                                    <span>=</span>
+                                  </>
+                                ) : null}
                                 <InlineAssetLabel
                                   label={selectedDstTokenSymbol}
                                   src={selectedDstTokenIconUrl}
                                 >
-                                  {formatTokenAmount(candidate.dstAmount, selectedDstToken.decimals)}{" "}
+                                  {formatTokenAmount(candidate.dstAmount, selectedDstToken.decimals, receiveBreakdown ? selectedDstToken.decimals : candidate.wormhole ? 8 : 6)}{" "}
                                   {selectedDstTokenSymbol}
                                 </InlineAssetLabel>
                               </p>
@@ -6077,6 +6377,33 @@ export function BridgeApp() {
                       {item.currentStep ? <p className="mt-2 break-words text-xs leading-5 text-white/60">{formatExecutionCopy(item.currentStep)}</p> : null}
                       {item.error ? <p className="mt-2 line-clamp-2 break-words text-xs leading-5 text-amber-200/80">{formatExecutionCopy(item.error)}</p> : null}
                       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
+                        {item.stargateBus && item.phase !== "error" ? (
+                          <button type="button" disabled={checkingHistoryId !== null || item.phase === "running"} onClick={() => void recheckStargateBusHistory(item)} className="rounded-full border border-white/15 px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-40">
+                            {checkingHistoryId === item.id ? "Checking…" : "Check status"}
+                          </button>
+                        ) : null}
+                        {item.wormhole && !["complete", "failed", "preparing"].includes(item.wormhole.state) ? <>
+                          <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleWormholeHistory(item, "check")}
+                            className="rounded-full border border-white/15 px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-40">{checkingHistoryId === item.id ? "Checking…" : "Check status"}</button>
+                          {item.wormhole.state === "governor_queued" ? (
+                            <p className="basis-full text-amber-200">The source transfer is confirmed. Claiming opens once Wormhole releases the attestation.</p>
+                          ) : null}
+                          {item.wormhole.state === "claim_queued" && item.wormhole.releaseAt
+                            ? <span className="text-white/70">Next check after {new Date(item.wormhole.releaseAt).toLocaleString()}</span> : null}
+                          {item.wormhole.state === "claim_ready" ? <button type="button" disabled={checkingHistoryId !== null}
+                            onClick={() => void handleWormholeHistory(item, "claim")}
+                            className="rounded-full bg-white px-2.5 py-1.5 text-black disabled:opacity-40">Claim {item.dstTokenSymbol}</button> : null}
+                          {item.wormhole.state === "source_pending" || item.wormhole.state === "claim_pending" ? <details className="w-full">
+                            <summary className="cursor-pointer text-white/70">Recover transaction</summary>
+                            <div className="mt-2 flex gap-2">
+                              <input aria-label="Wormhole recovery transaction hash" value={wormholeRecovery.id === item.id ? wormholeRecovery.hash : ""}
+                                onChange={event => setWormholeRecovery({ id: item.id, hash: event.target.value })} placeholder="Transaction hash from wallet activity"
+                                className="min-w-0 flex-1 rounded-lg border border-white/15 bg-black px-3 py-2 text-xs" />
+                              <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleWormholeHistory(item, "recover")}
+                                className="rounded-full border border-white/15 px-2.5 py-1.5 disabled:opacity-40">Recover</button>
+                            </div>
+                          </details> : null}
+                        </> : null}
                         {(item.cctpNative ?? item.cctp) && !["complete", "failed", "preparing"].includes((item.cctpNative ?? item.cctp)!.state) ? <>
                           <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleCctpHistory(item)} className="rounded-full border border-white/15 px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-40">{checkingHistoryId === item.id ? "Checking…" : "Check status"}</button>
                           {(item.cctpNative ?? item.cctp)!.state === "ready" ? <>
@@ -6109,7 +6436,7 @@ export function BridgeApp() {
                             {item.ccipUnwrap.hash ? "Check unwrap" : "Unwrap"}
                           </button>
                         ) : null}
-                        {item.explorerUrl ? <a className="text-white/70 hover:text-white" href={item.explorerUrl} target="_blank" rel="noreferrer">{item.ccipSubmission ? "CCIP Explorer" : "LayerZeroScan"} ↗</a> : null}
+                        {item.explorerUrl ? <a className="text-white/70 hover:text-white" href={item.explorerUrl} target="_blank" rel="noreferrer">{item.wormhole ? "Wormholescan" : item.ccipSubmission ? "CCIP Explorer" : "LayerZeroScan"} ↗</a> : null}
                       </div>
                       <details className="mt-2 text-xs">
                         <summary className="cursor-pointer py-1 text-white/50 hover:text-white">Details</summary>
@@ -6119,6 +6446,7 @@ export function BridgeApp() {
                           {item.ccipWrap?.hash ? <div><dt className="text-white/40">Wrapping transaction</dt><dd className="mt-1 font-mono">{item.ccipWrap.hash}</dd></div> : null}
                           {item.ccipUnwrap?.hash ? <div><dt className="text-white/40">Unwrapping transaction</dt><dd className="mt-1 font-mono">{item.ccipUnwrap.hash}</dd></div> : null}
                           {item.txHash ? <div><dt className="text-white/40">Transaction</dt><dd className="mt-1 font-mono">{item.txHash}</dd></div> : null}
+                          {item.stargateBus?.ticketId !== undefined ? <div><dt className="text-white/40">Bus ticket</dt><dd className="mt-1 font-mono">#{item.stargateBus.ticketId}</dd></div> : null}
                           {(item.cctpNative ?? item.cctp)?.claimHash ? <div><dt className="text-white/40">Claim transaction</dt><dd className="mt-1 font-mono">{(item.cctpNative ?? item.cctp)!.claimHash}</dd></div> : null}
                         </dl>
                         {item.error ? <p className="mt-3 whitespace-pre-wrap break-words text-xs leading-5 text-amber-200/80">{formatExecutionCopy(item.error)}</p> : null}
@@ -6138,6 +6466,18 @@ export function BridgeApp() {
         </main>
       </div>
 
+      {isCctpClaimOpen ? (
+        <CctpClaimModal
+          networks={CCTP_EVM.filter(network => wagmiConfig.chains.some(chain => chain.id === network.chainId))}
+          initialDomain={cctpEvmForKey(srcChainKey)?.domain}
+          history={executionHistory}
+          walletConnected={Boolean(address)}
+          onLookup={lookupManualCctp}
+          onAction={actOnManualCctp}
+          onConnect={() => { setWalletManagerNetwork("EVM"); setIsWalletManagerOpen(true); }}
+          onClose={() => setIsCctpClaimOpen(false)}
+        />
+      ) : null}
       {isCustomOftSetupModalOpen ? (
         <CustomOftSetupModal
           configs={customOftConfigs}

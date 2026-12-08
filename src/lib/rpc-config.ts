@@ -3,7 +3,7 @@ export type RpcConfig = Record<string, string[]>;
 // Public RPC defaults. Solana's official public endpoint rejects browser-origin
 // requests with 403, so use the PublicNode endpoint verified from the deployed app.
 export const DEFAULT_RPC_URLS: Record<string, string[]> = {
-  ethereum: ["https://eth.drpc.org"],
+  ethereum: ["https://eth.drpc.org", "https://ethereum-rpc.publicnode.com"],
   arbitrum: ["https://arbitrum.drpc.org"],
   base: ["https://base-rpc.publicnode.com", "https://mainnet.base.org", "https://base.drpc.org"],
   optimism: ["https://optimism.drpc.org"],
@@ -24,8 +24,9 @@ export const DEFAULT_RPC_URLS: Record<string, string[]> = {
   soneium: ["https://rpc.soneium.org", "https://soneium.drpc.org"],
   worldchain: ["https://worldchain.drpc.org"],
   zircuit: ["https://mainnet.zircuit.com"],
-  // Dynamic EVM chains use their numeric ID as the Settings key.
+  // EVM chains without a named Settings key use their numeric chain ID.
   "109": ["https://rpc.shibarium.shib.io"],
+  "196": ["https://rpc.xlayer.tech", "https://xlayerrpc.okx.com"],
   "592": ["https://evm.astar.network", "https://astar.api.onfinality.io/public"],
   "36900": ["https://adi.drpc.org"],
   solana: ["https://solana-rpc.publicnode.com"],

@@ -20,6 +20,7 @@ import {
   soneium,
   unichain,
   worldchain,
+  xLayer,
   zircuit,
 } from "viem/chains";
 import type { Chain } from "viem";
@@ -73,6 +74,7 @@ export const walletChains = [
   soneium,
   unichain,
   worldchain,
+  xLayer,
   zircuit,
 ] as const;
 

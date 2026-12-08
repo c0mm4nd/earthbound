@@ -3,7 +3,16 @@ import { fetchLayerZeroOftJson } from "@/lib/layerzero";
 
 export async function GET(request: NextRequest) {
   try {
-    const search = new URL(request.url).searchParams.toString();
+    const params = new URL(request.url).searchParams;
+    const addresses = params.get("contractAddresses");
+    if (addresses !== null) {
+      // The LayerZero catalog indexes EVM addresses in lowercase. Other
+      // networks can use case-sensitive addresses (for example Solana).
+      params.set("contractAddresses", addresses.split(",").map((address) =>
+        /^0x[0-9a-f]{40}$/i.test(address) ? address.toLowerCase() : address
+      ).join(","));
+    }
+    const search = params.toString();
     const path = `/list${search ? `?${search}` : ""}`;
     const { response, data } = await fetchLayerZeroOftJson(path);
 

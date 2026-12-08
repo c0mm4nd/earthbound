@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { bridgeQuoteError, WORMHOLE_QUOTE_UNAVAILABLE } from "@/lib/bridge-quote-error";
 import { formatUnits } from "viem";
 import {
   fetchLayerZeroJson,
@@ -161,6 +162,14 @@ function normalizeQuoteResponse(data: unknown) {
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
+    if (body?.provider === "wormhole") {
+      try {
+        const { getWormholeQuotes } = await import("@/lib/wormhole-service");
+        return NextResponse.json(await getWormholeQuotes(body));
+      } catch (error) {
+        return NextResponse.json({ error: bridgeQuoteError(error, WORMHOLE_QUOTE_UNAVAILABLE) }, { status: 422 });
+      }
+    }
     if (body?.provider === "cctp") {
       try { return NextResponse.json(await getCctpBridgeQuotes(body)); }
       catch (error) { return NextResponse.json({ error: error instanceof Error ? error.message : "CCTP quote unavailable." }, { status: error instanceof CctpRequestError ? 400 : 502 }); }

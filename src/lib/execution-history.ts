@@ -1,8 +1,10 @@
+import { assertWormholeTransfer, WORMHOLE_STATES, type WormholeTransfer } from "./wormhole-record";
 import { isCcipTransactionHash } from "./ccip-addresses";
 import type { SolanaSubmission } from "./solana-confirmation";
 import { assertCctpTransfer, type CctpTransfer } from "./cctp-evm";
 
 import { assertCctpNativeTransfer, type CctpNativeTransfer } from "./cctp-native-record";
+import { assertStargateBusTransfer, type StargateBusTransfer } from "./stargate-bus";
 
 export type CcipNativeConversion = { chainId: number; chainKey: string; token: string; amount: string; account: string; hash?: string; confirmed: boolean };
 
@@ -11,9 +13,11 @@ export type ExecutionHistoryItem = {
   quoteId: string;
   executionKey?: string;
   ccipTransferKey?: string;
+  wormhole?: WormholeTransfer;
   cctp?: CctpTransfer;
   cctpNative?: CctpNativeTransfer;
   solanaSubmission?: SolanaSubmission;
+  stargateBus?: StargateBusTransfer;
   ccipWrap?: CcipNativeConversion;
   ccipUnwrap?: CcipNativeConversion;
   ccipSubmission?: { chainId: number; family?: string; hash: string; confirmed: boolean };
@@ -52,8 +56,10 @@ export function parseExecutionHistory(serialized: string | null): ExecutionHisto
       const strings = ["id", "quoteId", "routeLabel", "srcChainName", "dstChainName", "srcTokenSymbol", "dstTokenSymbol", "srcAmount", "expectedDstAmount", "destinationAddress"];
       if (!strings.every((key) => typeof item[key] === "string") || !Number.isFinite(item.createdAt) || !Number.isFinite(item.updatedAt)) return false;
       if (!["running", "pending", "success", "error"].includes(item.phase)) return false;
+      if (item.wormhole) { try { assertWormholeTransfer(item.wormhole); } catch { return false; } }
       if (item.cctpNative) { try { assertCctpNativeTransfer(item.cctpNative); } catch { return false; } }
       if (item.cctp) { try { assertCctpTransfer(item.cctp); } catch { return false; } }
+      if (item.stargateBus) { try { assertStargateBusTransfer(item.stargateBus); } catch { return false; } }
       if (item.solanaSubmission && typeof item.solanaSubmission.signature !== "string") return false;
       if (item.ccipSubmission && (!Number.isSafeInteger(item.ccipSubmission.chainId) || !isCcipTransactionHash(item.ccipSubmission.family ?? "EVM", item.ccipSubmission.hash) || typeof item.ccipSubmission.confirmed !== "boolean")) return false;
       for (const conversion of [item.ccipWrap, item.ccipUnwrap]) {
@@ -74,7 +80,7 @@ export function mergeExecutionHistory(...groups: ExecutionHistoryItem[][]): Exec
     if (!existing || item.updatedAt >= existing.updatedAt) byId.set(item.id, item);
   }
   return [...byId.values()].sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
-    .filter((item, index) => index < HISTORY_LIMIT || ((item.cctpNative ?? item.cctp) && !["complete", "failed", "preparing"].includes((item.cctpNative ?? item.cctp)!.state)));
+    .filter((item, index) => index < HISTORY_LIMIT || (item.wormhole && !["complete", "failed", "preparing"].includes(item.wormhole.state)) || (item.stargateBus && ["pending", "running"].includes(item.phase)) || ((item.cctpNative ?? item.cctp) && !["complete", "failed", "preparing"].includes((item.cctpNative ?? item.cctp)!.state)));
 }
 
 // Remove the tab-only copy only after its durable replacement has been written.
@@ -91,6 +97,13 @@ export function loadExecutionHistory(storage: Storage, legacyStorage: Storage): 
 }
 
 export function recoverExecutionHistory(items: ExecutionHistoryItem[]): ExecutionHistoryItem[] {
+  items = items.map(item => item.wormhole && item.phase === "running" ? {
+    ...item, phase: item.wormhole.state === "preparing" ? "error" : "pending", currentStep: WORMHOLE_STATES[item.wormhole.state],
+  } : item);
+  items = items.map(item => item.stargateBus && item.phase === "running" ? {
+    ...item, phase: "pending", transferStatus: "CONFIRMATION_PENDING",
+    currentStep: "Bus transaction restored. Check its ticket status before sending again.",
+  } : item);
   items = items.map(item => (item.cctpNative ?? item.cctp) && item.phase === "running" ? {
     ...item, phase: (item.cctpNative ?? item.cctp)!.state === "preparing" ? "error" : "pending",
     currentStep: "CCTP transfer restored. Check its status before sending again.",

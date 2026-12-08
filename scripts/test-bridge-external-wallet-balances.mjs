@@ -113,19 +113,25 @@ const sandbox = {
       };
     }
 
-    if (specifier === "@mysten/sui/jsonRpc") {
+    if (specifier === "@mysten/sui/grpc") {
       return {
-        SuiJsonRpcClient: class SuiJsonRpcClient {
-          constructor(options) {
-            calls.push(["sui-client", options.url]);
+        SuiGrpcClient: class SuiGrpcClient {
+          constructor({ baseUrl, network }) {
+            calls.push(["sui-client", baseUrl, network]);
           }
 
-          async getBalance({ owner, coinType }) {
-            calls.push(["sui-getBalance", owner, coinType]);
-            return { totalBalance: coinType === "0x2::sui::SUI" ? "900" : "91" };
-          }
+          core = {
+            async getBalance({ owner, coinType }) {
+              calls.push(["sui-getBalance", owner, coinType]);
+              if (owner === "empty-sui-owner") {
+                return { balance: { balance: "0", coinBalance: "0", addressBalance: "0" } };
+              }
+              return coinType === "0x2::sui::SUI"
+                ? { balance: { balance: "900", coinBalance: "800", addressBalance: "100" } }
+                : { balance: { balance: "91", coinBalance: "0", addressBalance: "91" } };
+            },
+          };
         },
-        getJsonRpcFullnodeUrl: () => "https://sui-mainnet.example",
       };
     }
 
@@ -197,7 +203,7 @@ assert.equal(
   await fetchExternalWalletBalance({
     chainType: "SUI",
     account: "sui-owner",
-    tokenAddress: "0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+    tokenAddress: "0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE",
   }),
   900n,
 );
@@ -209,6 +215,15 @@ assert.equal(
     tokenAddress: "0x123::coin::COIN",
   }),
   91n,
+);
+
+assert.equal(
+  await fetchExternalWalletBalance({
+    chainType: "SUI",
+    account: "empty-sui-owner",
+    tokenAddress: "native",
+  }),
+  0n,
 );
 
 assert.equal(
@@ -262,10 +277,12 @@ assert.deepEqual(calls, [
     "solana-owner",
     "Eh6XEPhSwoLv5wFApukmnaVSHQ6sAnoD9BmgmwQoN2sN",
   ],
-  ["sui-client", "https://custom-sui.example"],
+  ["sui-client", "https://custom-sui.example", "mainnet"],
   ["sui-getBalance", "sui-owner", "0x2::sui::SUI"],
-  ["sui-client", "https://custom-sui.example"],
+  ["sui-client", "https://custom-sui.example", "mainnet"],
   ["sui-getBalance", "sui-owner", "0x123::coin::COIN"],
+  ["sui-client", "https://custom-sui.example", "mainnet"],
+  ["sui-getBalance", "empty-sui-owner", "0x2::sui::SUI"],
   ["iota-client", "https://custom-iota.example"],
   ["iota-getBalance", "iota-owner", "0x2::iota::IOTA"],
   ["iota-client", "https://custom-iota.example"],
@@ -286,4 +303,4 @@ fallbackWrongOwner = true;
 await assert.rejects(fetchExternalWalletBalance(request), /Invalid Solana associated token account/);
 indexedError = new Error("network timeout");
 await assert.rejects(fetchExternalWalletBalance(request), /network timeout/);
-console.log("External balances: indexed balances, Token-2022 ATA fallback, missing/frozen accounts, owner checks, and RPC errors passed.");
+console.log("External balances: Sui gRPC totals and zero balances, Solana indexed balances and Token-2022 ATA fallback, and IOTA balances passed.");

@@ -17,6 +17,7 @@ import type {
   BridgeChain,
   BridgeQuote,
   BridgeToken,
+  BuildUserStepsResponse,
   LayerZeroOftListResponse,
   TransactionUserStep,
 } from "./bridge-types";
@@ -28,8 +29,6 @@ import {
   type LayerZeroMessagingFee,
   type LayerZeroOftV2SendParam,
 } from "./custom-oft";
-
-type BridgeQuoteResponseLike = { quotes: unknown[] };
 
 const validationAbi = parseAbi([
   "function peers(uint32) view returns (bytes32)",
@@ -110,7 +109,9 @@ export function directOftRecipient(chainType: string, address: string): Hex {
 }
 
 export type DirectOftQuoteArgs = {
-  metadata: LayerZeroOftListResponse;
+  stargateMode?: "taxi" | "bus";
+  metadata?: LayerZeroOftListResponse;
+  fetchMetadata?: () => Promise<LayerZeroOftListResponse>;
   srcChain: BridgeChain;
   dstChain: BridgeChain;
   srcToken: BridgeToken;
@@ -130,7 +131,23 @@ export type DirectOftQuoteArgs = {
   discoverPeers?: boolean;
   // API transactions are discovery hints only; never return them for execution.
   fetchDiscoveryQuote?: () => Promise<unknown>;
+  fetchDiscoverySteps?: (quoteId: string) => Promise<BuildUserStepsResponse>;
 };
+
+// USD.AI publishes a separate adapter for sUSDai on these two chains.
+// https://docs.usd.ai/technical-overview/contract-addresses
+function findSusdaiOftMetadata({ srcChain, dstChain, srcToken, dstToken }: DirectOftQuoteArgs): LayerZeroOftListResponse | undefined {
+  const innerTokenAddress = "0x0B2b2B2076d95dda7817e785989fE353fe955ef9";
+  const matchesDeployment = (chain: BridgeChain, token: BridgeToken) =>
+    chain.chainType === "EVM" && token.chainKey === chain.chainKey &&
+    ((chain.chainKey === "arbitrum" && chain.chainId === 42161) ||
+      (chain.chainKey === "ethereum" && chain.chainId === 1)) &&
+    token.address.toLowerCase() === innerTokenAddress.toLowerCase();
+  if (!matchesDeployment(srcChain, srcToken) || !matchesDeployment(dstChain, dstToken)) return;
+
+  const deployment = { address: "0xffB20098FD7B8E84762eea4609F299D101427f24", innerTokenAddress };
+  return { sUSDai: [{ endpointVersion: "v2", deployments: { arbitrum: deployment, ethereum: deployment } }] };
+}
 
 export function extractOftCandidates(data: unknown, chain: BridgeChain, dstEid: number): Address[] {
   const candidates = new Set<Address>();
@@ -187,7 +204,7 @@ async function discoverPeerMetadata(args: DirectOftQuoteArgs, hints: Address[] =
     const { discoverSolanaOftStores } = await import("./direct-oft-solana-discovery");
     const { createSolanaOftAdapter } = await import("./direct-oft-solana");
     const { DEFAULT_RPC_URLS } = await import("./rpc-config");
-    const stores = await discoverSolanaOftStores(args.solanaRpcUrl ?? DEFAULT_RPC_URLS.solana[0], args.srcToken.address, args.metadata);
+    const stores = await discoverSolanaOftStores(args.solanaRpcUrl ?? DEFAULT_RPC_URLS.solana[0], args.srcToken.address, args.metadata ?? {});
     const results = await Promise.allSettled(stores.map(async (storeAddress) => {
       const solana = await createSolanaOftAdapter({ rpcUrl: args.solanaRpcUrl, storeAddress,
         deployment: { address: args.srcToken.address }, token: args.srcToken,
@@ -303,18 +320,19 @@ export async function buildDirectOftQuote(
     const { buildDirectStargateQuote } = await import("./direct-stargate");
     return buildDirectStargateQuote(args);
   }
+  if (args.stargateMode === "bus") throw new Error("No registered Stargate Bus route for these assets.");
+  const metadata = args.metadata ?? findSusdaiOftMetadata(args) ?? await args.fetchMetadata?.() ?? {};
   // Discovery and construction validate the same destination. Reuse reads only
   // inside this quote, including recursive mesh selection; execution starts fresh.
   const receiveReads = new Map<string, Promise<ReceiveState>>();
   const readReceiveState = args.loadReceiveState ?? fetchNonEvmReceiveState;
-  args = { ...args, loadReceiveState: (request) => {
+  args = { ...args, metadata, loadReceiveState: (request) => {
     const key = JSON.stringify(request);
     let pending = receiveReads.get(key);
     if (!pending) { pending = readReceiveState(request); receiveReads.set(key, pending); }
     return pending;
   } };
   const {
-    metadata,
     srcChain,
     dstChain,
     srcToken,
@@ -379,9 +397,23 @@ export async function buildDirectOftQuote(
     let discovered = await discoverPeerMetadata(args);
     if (!discovered.discovered?.length && args.fetchDiscoveryQuote && srcChain.chainType === "EVM" && supportsDirectOftRoute("EVM", dstChain.chainType)) {
       const discoveryResponse = await args.fetchDiscoveryQuote();
-      const hints = extractOftCandidates(discoveryResponse, srcChain, dstEid);
-      if (!hints.length && Array.isArray((discoveryResponse as BridgeQuoteResponseLike)?.quotes) && !(discoveryResponse as BridgeQuoteResponseLike).quotes.length) {
+      const quotes = (discoveryResponse as { quotes?: BridgeQuote[] } | null)?.quotes;
+      if (Array.isArray(quotes) && !quotes.length) {
         throw new Error(`No direct OFT mesh verified for ${srcToken.symbol} from ${srcChain.shortName ?? srcChain.chainKey} to ${dstChain.shortName ?? dstChain.chainKey}; the bridge provider also returned no route. Choose another destination or bridge through a supported intermediate chain.`);
+      }
+      let hints = extractOftCandidates(discoveryResponse, srcChain, dstEid);
+      if (!hints.length && args.fetchDiscoverySteps && Array.isArray(quotes)) {
+        // Stargate can return the calldata separately for a single-hop OFT quote.
+        const quote = quotes.slice(0, 8).find(candidate =>
+          typeof candidate?.id === "string" && candidate.id.length > 0 &&
+          Array.isArray(candidate.userSteps) && !candidate.userSteps.length &&
+          Array.isArray(candidate.routeSteps) && candidate.routeSteps.length === 1 &&
+          candidate.routeSteps[0]?.type === "OFT_V2",
+        );
+        if (quote) {
+          const { userSteps } = await args.fetchDiscoverySteps(quote.id);
+          hints = extractOftCandidates({ quotes: [{ ...quote, userSteps }] }, srcChain, dstEid);
+        }
       }
       if (hints.length) discovered = await discoverPeerMetadata(args, hints);
     }
@@ -718,6 +750,7 @@ export async function buildDirectOftQuote(
         ? [
             {
               type: "OFT",
+              includedInAmount: true,
               description: "OFT contract fee / reward",
               amount: tokenFee.toString(),
               chainKey: srcChain.chainKey,

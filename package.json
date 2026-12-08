@@ -7,8 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
+    "test:wormhole": "node --test scripts/test-wormhole.mjs",
     "test:chains": "node scripts/test-evm-chain-coverage.mjs && node scripts/test-robinhood-oft.mjs",
-    "test:stargate": "node --test scripts/test-direct-stargate.mjs",
+    "test:stargate": "node --test scripts/test-direct-stargate.mjs scripts/test-stargate-bus.mjs",
     "test:cctp": "node --test scripts/test-cctp.mjs scripts/test-cctp-execution.mjs scripts/test-cctp-bridge.mjs scripts/test-cctp-solana.mjs scripts/test-cctp-aptos.mjs scripts/test-cctp-sui.mjs scripts/test-cctp-starknet.mjs scripts/test-cctp-stellar.mjs scripts/test-cctp-solana-execution.mjs scripts/test-cctp-aptos-execution.mjs scripts/test-cctp-sui-execution.mjs scripts/test-cctp-starknet-execution.mjs scripts/test-cctp-stellar-execution.mjs scripts/test-cctp-native-lifecycle.mjs scripts/test-cctp-native-app.mjs scripts/test-cctp-native-service.mjs",
     "test:ccip": "node --test scripts/test-ccip.mjs scripts/test-ccip-execution.mjs scripts/test-ccip-solana.mjs scripts/test-ccip-aptos.mjs scripts/test-ccip-canton.mjs scripts/test-ccip-native.mjs scripts/test-ccip-wrapped-native.mjs",
     "test:ccip:solana": "node scripts/test-ccip-solana.mjs",
@@ -42,7 +43,27 @@
     "@tonconnect/ui-react": "^2.4.2",
     "@walletconnect/sign-client": "2.23.8",
     "@walletconnect/types": "2.23.8",
+    "@wormhole-foundation/sdk-aptos": "6.1.4",
+    "@wormhole-foundation/sdk-aptos-core": "6.1.4",
+    "@wormhole-foundation/sdk-aptos-tokenbridge": "6.1.4",
+    "@wormhole-foundation/sdk-base": "6.1.4",
+    "@wormhole-foundation/sdk-connect": "6.1.4",
+    "@wormhole-foundation/sdk-definitions": "6.1.4",
+    "@wormhole-foundation/sdk-definitions-ntt": "8.0.1",
+    "@wormhole-foundation/sdk-evm": "6.1.4",
+    "@wormhole-foundation/sdk-evm-core": "6.1.4",
+    "@wormhole-foundation/sdk-evm-ntt": "8.0.1",
+    "@wormhole-foundation/sdk-evm-tokenbridge": "6.1.4",
+    "@wormhole-foundation/sdk-solana": "6.1.4",
+    "@wormhole-foundation/sdk-solana-core": "6.1.4",
+    "@wormhole-foundation/sdk-solana-ntt": "8.0.1",
+    "@wormhole-foundation/sdk-solana-tokenbridge": "6.1.4",
+    "@wormhole-foundation/sdk-sui": "6.1.4",
+    "@wormhole-foundation/sdk-sui-core": "6.1.4",
+    "@wormhole-foundation/sdk-sui-ntt": "8.0.1",
+    "@wormhole-foundation/sdk-sui-tokenbridge": "6.1.4",
     "buffer": "6.0.3",
+    "ethers6": "npm:ethers@6.17.0",
     "next": "16.4.3",
     "patch-package": "8.0.1",
     "react": "19.2.4",
@@ -75,6 +96,7 @@
     "ws@>=8.0.0 <8.21.0": "8.21.0"
   },
   "optionalDependencies": {
-    "bufferutil": "4.1.0"
+    "bufferutil": "4.1.0",
+    "utf-8-validate": "6.1.0"
   }
 }

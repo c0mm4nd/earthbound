@@ -105,7 +105,7 @@ export function cctpApproveTransaction(t: CctpTransfer, amount: bigint) {
   const source = cctpEvm(t.sourceDomain);
   return { to: source.usdc as Address, value: BigInt(0), data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [source.messenger, amount] }) };
 }
-export function cctpSourceMessage(receipt: Pick<TransactionReceipt, "status" | "logs">, t: CctpTransfer): Hex {
+export function cctpSourceMessage(receipt: Pick<TransactionReceipt, "status" | "logs">, t: Pick<CctpTransfer, "sourceDomain">): Hex {
   if (receipt.status !== "success") throw new Error("CCTP burn transaction reverted.");
   const transmitter = cctpEvm(t.sourceDomain).transmitter;
   const messages = receipt.logs.flatMap(log => {

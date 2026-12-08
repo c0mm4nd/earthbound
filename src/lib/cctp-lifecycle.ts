@@ -1,6 +1,6 @@
-import { encodeFunctionData, erc20Abi, pad, type Address, type Hex, type PublicClient, type TransactionReceipt } from "viem";
+import { encodeFunctionData, erc20Abi, pad, slice, type Address, type Hex, type PublicClient, type TransactionReceipt } from "viem";
 import { assertCctpTransfer, CCTP_ABI, cctpApproveTransaction, cctpBurnTransaction, cctpEvm, cctpSourceMessage, type CctpTransfer } from "./cctp-evm";
-import { assertCctpMessage, cctpAttesters, selectCctpAttestation } from "./cctp-message";
+import { assertCctpMessage, cctpAttesters, parseCctpMessage, selectCctpAttestation } from "./cctp-message";
 
 export type CctpClient = Pick<PublicClient, "getChainId" | "readContract" | "getTransactionReceipt" | "getBlockNumber" | "call">;
 export type CctpProof = { message: Hex; attestation: Hex };
@@ -33,6 +33,35 @@ export async function verifyCctpProof(client: CctpClient, t: CctpTransfer, proof
 
 function missingReceipt(error: unknown) {
   return error instanceof Error && /TransactionReceiptNotFoundError|could not be found|not found/i.test(`${error.name} ${error.message}`);
+}
+
+export async function recoverCctpBurn(sourceDomain: number, burnHash: Hex, source: CctpClient): Promise<CctpTransfer> {
+  if (await source.getChainId() !== cctpEvm(sourceDomain).chainId) throw new Error("Wrong source RPC network.");
+  let receipt: TransactionReceipt;
+  try {
+    receipt = await source.getTransactionReceipt({ hash: burnHash });
+  } catch (error) {
+    if (missingReceipt(error)) throw new Error("Burn transaction is not confirmed on the selected source chain. Check the chain and transaction hash.");
+    throw error;
+  }
+  if (receipt.transactionHash.toLowerCase() !== burnHash.toLowerCase()) throw new Error("Source receipt hash mismatch.");
+  const sourceMessage = cctpSourceMessage(receipt, { sourceDomain });
+  const burn = parseCctpMessage(sourceMessage);
+  if (burn.minFinality !== 1000 && burn.minFinality !== 2000) throw new Error("Unsupported CCTP finality threshold.");
+  const transfer: CctpTransfer = {
+    sourceDomain,
+    destinationDomain: burn.destinationDomain,
+    sender: slice(burn.messageSender, 12),
+    recipient: slice(burn.mintRecipient, 12),
+    amount: burn.amount.toString(),
+    maxFee: burn.maxFee.toString(),
+    finality: burn.minFinality,
+    burnHash,
+    sourceMessage,
+    state: "attestation_pending",
+  };
+  assertCctpMessage(sourceMessage, transfer, false);
+  return transfer;
 }
 
 export async function monitorCctpTransfer(t: CctpTransfer, deps: {

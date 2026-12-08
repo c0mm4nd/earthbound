@@ -4,7 +4,6 @@ import { confirmSolanaSubmission, inspectSolanaSubmission, type SolanaSubmission
 
 import { IotaClient } from "@iota/iota-sdk/client";
 import { IOTA_TYPE_ARG } from "@iota/iota-sdk/utils";
-import { SuiJsonRpcClient } from "@mysten/sui/jsonRpc";
 import { SUI_TYPE_ARG } from "@mysten/sui/utils";
 import { Connection, PublicKey, VersionedTransaction } from "@solana/web3.js";
 import type { BridgeChainType, QuoteUserStep, TransactionPayload } from "@/lib/bridge-types";
@@ -398,11 +397,6 @@ function getSolanaConnection() {
   return new Connection(solanaRpcUrl, "confirmed");
 }
 
-function getSuiClient() {
-  const suiRpcUrl = getEffectiveRpcUrls("sui", loadRpcConfig())[0];
-  return new SuiJsonRpcClient({ network: "mainnet", url: suiRpcUrl });
-}
-
 function getIotaClient() {
   const iotaRpcUrl = getEffectiveRpcUrls("iota", loadRpcConfig())[0];
   return new IotaClient({ url: iotaRpcUrl });
@@ -410,8 +404,9 @@ function getIotaClient() {
 
 function getMoveCoinType(tokenAddress: string, nativeCoinType: string) {
   const normalizedTokenAddress = tokenAddress.trim();
+  const address = normalizedTokenAddress.toLowerCase();
 
-  if (normalizedTokenAddress === NATIVE_TOKEN_ADDRESS) {
+  if (address === NATIVE_TOKEN_ADDRESS || address === "native") {
     return nativeCoinType;
   }
 
@@ -897,8 +892,11 @@ export async function fetchExternalWalletBalance({
         return undefined;
       }
 
-      const balance = await getSuiClient().getBalance({ owner: account, coinType });
-      return BigInt(balance.totalBalance);
+      const { SuiGrpcClient } = await import("@mysten/sui/grpc");
+      const baseUrl = getEffectiveRpcUrls("sui", loadRpcConfig())[0];
+      const client = new SuiGrpcClient({ network: "mainnet", baseUrl });
+      const { balance } = await client.core.getBalance({ owner: account, coinType });
+      return BigInt(balance.balance);
     }
     case "IOTAMOVE": {
       const coinType = getMoveCoinType(tokenAddress, IOTA_TYPE_ARG);
@@ -960,7 +958,7 @@ export async function executeSolanaUserSteps(userSteps: QuoteUserStep[], expecte
   }
 
   const connection = getSolanaConnection();
-  if (userSteps.some(step => getEncodedTransactionPayload(step)?.ccip || getEncodedTransactionPayload(step)?.cctp) &&
+  if (userSteps.some(step => getEncodedTransactionPayload(step)?.ccip || getEncodedTransactionPayload(step)?.cctp || getEncodedTransactionPayload(step)?.wormhole) &&
       await connection.getGenesisHash() !== "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d") throw new Error("Connect to Solana mainnet for this transfer.");
   let lastSignature: string | undefined;
   let executedSteps = 0;
@@ -1007,7 +1005,7 @@ export async function executeSolanaUserSteps(userSteps: QuoteUserStep[], expecte
     if (provider.publicKey?.toBase58() !== versionedTransaction.message.staticAccountKeys[0].toBase58())
       throw new Error("Solana wallet changed. Refresh the quote.");
     let submittedValidity: SolanaSubmission["validity"];
-    if (provider.signAndSendTransaction) {
+    if (provider.signAndSendTransaction && !(getEncodedTransactionPayload(step)?.wormhole && provider.signTransaction)) {
       // The wallet may rebuild the message before broadcasting. Its returned
       // signature is authoritative; the original blockhash is not.
       const result = await provider.signAndSendTransaction(versionedTransaction);
@@ -1018,12 +1016,12 @@ export async function executeSolanaUserSteps(userSteps: QuoteUserStep[], expecte
 
       lastSignature = result.signature;
     } else if (provider.signTransaction) {
-      const originalMessage = getEncodedTransactionPayload(step)?.ccip || getEncodedTransactionPayload(step)?.cctp ? versionedTransaction.message.serialize() : undefined;
+      const originalMessage = getEncodedTransactionPayload(step)?.ccip || getEncodedTransactionPayload(step)?.cctp || getEncodedTransactionPayload(step)?.wormhole ? versionedTransaction.message.serialize() : undefined;
       const signedTransaction = await provider.signTransaction(versionedTransaction);
       if (originalMessage) {
         const signedMessage = signedTransaction.message.serialize();
         if (signedMessage.length !== originalMessage.length || signedMessage.some((value, i) => value !== originalMessage[i])) {
-          throw new Error(`The wallet changed the reviewed ${getEncodedTransactionPayload(step)?.cctp ? "CCTP" : "CCIP"} transaction. Refresh before sending.`);
+          throw new Error(`The wallet changed the reviewed transaction. Refresh before sending.`);
         }
         assertWalletAccount(provider.publicKey?.toBase58(), expectedAccount);
         beforeSign?.();
@@ -1095,7 +1093,7 @@ export async function executeAptosUserSteps(userSteps: QuoteUserStep[], expected
     }
 
     assertWalletAccount((await provider.account?.())?.address, expectedAccount, true);
-    if (encoded.ccip || encoded.cctp) {
+    if (encoded.ccip || encoded.cctp || encoded.wormhole) {
       const network = await provider.network?.();
       const name = typeof network === "string" ? network : network?.name;
       const id = typeof network === "object" ? network.chainId ?? network.chain_id : undefined;
@@ -1300,7 +1298,7 @@ async function executeSerializedMoveUserSteps(
     });
 
     lastHash = getTransactionHash(result) ?? lastHash;
-    if (encoded.cctp && (!lastHash || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(lastHash))) throw new Error("Wallet returned no valid Sui digest. Check wallet activity before retrying.");
+    if ((encoded.cctp || encoded.wormhole) && (!lastHash || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(lastHash))) throw new Error("Wallet returned no valid Sui digest. Check wallet activity before retrying.");
     if (lastHash) lifecycle?.submitted?.(lastHash);
     const effects = (result as { effects?: { status?: { status?: string; error?: string } } } | null)?.effects;
     if (effects?.status?.status === "failure") throw new Error(effects.status.error ?? `${chainType} transaction failed.`);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { decodeFunctionData, toHex } from 'viem';
 import { load, evm, transfer, burnHash, claimHash, message, receipt, proof, iris, client } from './helpers/cctp-fixture.mjs';
-const { initiateCctpTransfer, monitorCctpTransfer, claimCctpTransfer, verifyCctpProof } = load('cctp-lifecycle');
+const { initiateCctpTransfer, monitorCctpTransfer, claimCctpTransfer, recoverCctpBurn, verifyCctpProof } = load('cctp-lifecycle');
 const { assertCctpMessage, selectCctpAttestation } = load('cctp-message');
 const original = { ...transfer, sourceMessage: message(), burnHash };
 
@@ -73,6 +73,20 @@ test('Circle complete means ready; only authenticated consumed nonce means deliv
   assert.equal((await monitor(dest)).transfer.state, 'complete');
   const pending = await monitorCctpTransfer(original, { source: client(0), destination: client(6), messages: async () => ({ messages: [] }) });
   assert.equal(pending.transfer.state, 'attestation_pending');
+});
+
+test('manual lookups reconstruct an external Arc to X Layer burn from the verified receipt', async () => {
+  const external = { ...transfer, sourceDomain: 26, destinationDomain: 37, finality: 2000, maxFee: '0' };
+  const r = receipt(external);
+  const source = client(26, { getTransactionReceipt: async () => r });
+  const recovered = await recoverCctpBurn(26, burnHash, source);
+  assert.deepEqual({ ...recovered }, { ...external, burnHash, sourceMessage: message(external), state: 'attestation_pending' });
+  await assert.rejects(() => recoverCctpBurn(0, burnHash, source), /Wrong source RPC/);
+  await assert.rejects(() => recoverCctpBurn(26, claimHash, source), /receipt hash mismatch/);
+  const duplicate = client(26, { getTransactionReceipt: async () => ({ ...r, logs: [...r.logs, ...r.logs] }) });
+  await assert.rejects(() => recoverCctpBurn(26, burnHash, duplicate), /exactly one/);
+  const wrongEmitter = client(26, { getTransactionReceipt: async () => ({ ...r, logs: [{ ...r.logs[0], address: external.sender }] }) });
+  await assert.rejects(() => recoverCctpBurn(26, burnHash, wrongEmitter), /exactly one/);
 });
 
 test('claim constructs receiveMessage locally, simulates and saves before submission', async () => {
