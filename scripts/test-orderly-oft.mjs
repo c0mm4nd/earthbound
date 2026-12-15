@@ -82,7 +82,7 @@ assert.equal(q.dstAmount, '1000000000000'); assert.equal(receiveChecked, 100n * 
 const p = decodeFunctionData({ abi: layerZeroOftV2Abi, data: q.userSteps[0].transaction.encoded.data }).args[0];
 assert.equal(p.amountLD, 100n * 10n ** 18n, 'EVM dust stays in the wallet');
 assert.equal(p.minAmountLD, p.amountLD); assert.equal(q.fees.length, 1);
-const reverse = await buildDirectOftQuote({ ...args, srcChain: sol, dstChain: evm, srcToken: st, dstToken: et, from: args.to, to: args.from, amount: 100n * 10n ** 10n });
+const reverse = await buildDirectOftQuote({ ...args, simulate: true, srcChain: sol, dstChain: evm, srcToken: st, dstToken: et, from: args.to, to: args.from, amount: 100n * 10n ** 10n });
 assert.equal(reverse.dstAmount, '100000000000000000000'); assert.equal(sent.amountLD, 100n * 10n ** 10n);
 encoding = undefined; await assert.rejects(buildDirectOftQuote(args), /encodings do not match/); encoding = 'orderly-u256';
 await assert.rejects(buildDirectOftQuote({ ...args, amount: (u64 + 1n) * 10n ** 8n }), /integer limit/);

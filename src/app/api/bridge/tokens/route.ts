@@ -1,4 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
+import { supplementOftTokens } from "@/lib/oft-catalog";
+import { getOftCatalog } from "@/lib/oft-catalog-server";
 import { fetchLayerZeroJson } from "@/lib/layerzero";
 import { getCcipCatalog } from "@/lib/ccip-api";
 import { ccipDestinationTokens, mergeBridgeTokens } from "@/lib/ccip";
@@ -14,13 +16,19 @@ export async function GET(request: NextRequest) {
     const fromChain = params.get("transferrableFromChainKey");
     const fromToken = params.get("transferrableFromTokenAddress");
     if (Boolean(fromChain) !== Boolean(fromToken)) return NextResponse.json({ error: "Source chain and token must be provided together." }, { status: 400 });
-    const [base, ccip, wormhole] = await Promise.allSettled([fetchLayerZeroJson(path), getCcipCatalog(), getWormholeCatalog()]);
+    const [base, ccip, wormhole, ofts] = await Promise.allSettled([
+      fetchLayerZeroJson(path, { signal: AbortSignal.timeout(8000) }), getCcipCatalog(), getWormholeCatalog(), getOftCatalog(),
+    ]);
     const baseOk = base.status === "fulfilled" && base.value.response.ok && Array.isArray(base.value.data?.tokens);
-    if (!baseOk && ccip.status === "rejected" && wormhole.status === "rejected" && !mergeCctpTokens([], fromChain, fromToken).length) throw new Error("Token catalogs are temporarily unavailable.");
+    const layerZero = supplementOftTokens(
+      baseOk && base.status === "fulfilled" ? base.value.data.tokens : [],
+      ofts.status === "fulfilled" ? ofts.value : {}, fromChain, fromToken,
+    );
+    if (!baseOk && !layerZero.length && ccip.status === "rejected" && wormhole.status === "rejected" && !mergeCctpTokens([], fromChain, fromToken).length) throw new Error("Token catalogs are temporarily unavailable.");
     const ccipTokens = ccip.status === "fulfilled"
       ? fromChain && fromToken ? ccipDestinationTokens(ccip.value, fromChain, fromToken) : ccip.value.tokens
       : [];
-    let tokens = mergeCctpTokens(mergeBridgeTokens(baseOk && base.status === "fulfilled" ? base.value.data.tokens : [], ccipTokens), fromChain, fromToken);
+    let tokens = mergeCctpTokens(mergeBridgeTokens(layerZero, ccipTokens), fromChain, fromToken);
     const warnings = [...(!baseOk ? ["Some token routes are temporarily unavailable."] : []), ...(ccip.status === "rejected" ? ["CCIP token routes are temporarily unavailable."] : [])];
     if (ccip.status === "fulfilled") warnings.push(...(ccip.value.warnings ?? []));
     if (wormhole.status === "fulfilled") {

@@ -13,6 +13,7 @@ import {
   parseAbiParameters,
   type Hex,
 } from "viem";
+import { mergeOftCatalogs } from "./oft-catalog";
 import type {
   BridgeChain,
   BridgeQuote,
@@ -134,19 +135,40 @@ export type DirectOftQuoteArgs = {
   fetchDiscoverySteps?: (quoteId: string) => Promise<BuildUserStepsResponse>;
 };
 
-// USD.AI publishes a separate adapter for sUSDai on these two chains.
-// https://docs.usd.ai/technical-overview/contract-addresses
-function findSusdaiOftMetadata({ srcChain, dstChain, srcToken, dstToken }: DirectOftQuoteArgs): LayerZeroOftListResponse | undefined {
-  const innerTokenAddress = "0x0B2b2B2076d95dda7817e785989fE353fe955ef9";
-  const matchesDeployment = (chain: BridgeChain, token: BridgeToken) =>
-    chain.chainType === "EVM" && token.chainKey === chain.chainKey &&
-    ((chain.chainKey === "arbitrum" && chain.chainId === 42161) ||
-      (chain.chainKey === "ethereum" && chain.chainId === 1)) &&
-    token.address.toLowerCase() === innerTokenAddress.toLowerCase();
-  if (!matchesDeployment(srcChain, srcToken) || !matchesDeployment(dstChain, dstToken)) return;
+// Separate adapters can be missing from the public OFT list. These addresses
+// only seed discovery. Every quote still checks token(), peers and limits.
+const knownOftAdapters = [
+  // https://docs.usd.ai/technical-overview/contract-addresses
+  {
+    symbol: "sUSDai",
+    innerTokenAddress: "0x0B2b2B2076d95dda7817e785989fE353fe955ef9",
+    address: "0xffB20098FD7B8E84762eea4609F299D101427f24",
+    chains: { ethereum: 1, arbitrum: 42161 },
+  },
+  // https://docs.agora.finance/developer/contract-deployments
+  {
+    symbol: "AUSD",
+    innerTokenAddress: "0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a",
+    address: "0x9CaB7Ede13dc56652E44D2404E969C212f22689b",
+    chains: { ethereum: 1, monad: 143 },
+  },
+] as const;
 
-  const deployment = { address: "0xffB20098FD7B8E84762eea4609F299D101427f24", innerTokenAddress };
-  return { sUSDai: [{ endpointVersion: "v2", deployments: { arbitrum: deployment, ethereum: deployment } }] };
+export function findKnownOftMetadata({
+  srcChain, dstChain, srcToken, dstToken,
+}: Pick<DirectOftQuoteArgs, "srcChain" | "dstChain" | "srcToken" | "dstToken">): LayerZeroOftListResponse | undefined {
+  if (srcChain.chainKey === dstChain.chainKey) return;
+  for (const { symbol, innerTokenAddress, address, chains } of knownOftAdapters) {
+    const matches = (chain: BridgeChain, token: BridgeToken) =>
+      chain.chainType === "EVM" && token.chainKey === chain.chainKey &&
+      Object.entries(chains).some(([key, id]) => chain.chainKey === key && chain.chainId === id) &&
+      token.address.toLowerCase() === innerTokenAddress.toLowerCase();
+    if (!matches(srcChain, srcToken) || !matches(dstChain, dstToken)) continue;
+    const deployment = { address, innerTokenAddress };
+    return { [symbol]: [{ endpointVersion: "v2", deployments: {
+      [srcChain.chainKey]: deployment, [dstChain.chainKey]: deployment,
+    } }] };
+  }
 }
 
 export function extractOftCandidates(data: unknown, chain: BridgeChain, dstEid: number): Address[] {
@@ -165,7 +187,7 @@ export function extractOftCandidates(data: unknown, chain: BridgeChain, dstEid: 
   for (const quote of quotes.slice(0, 8)) {
     if (!quote || !Array.isArray(quote.userSteps)) continue;
     // More than one route step can represent a swap, compose, or intermediate bridge.
-    if (Array.isArray(quote.routeSteps) && (quote.routeSteps.length > 1 || quote.routeSteps.some(step => /MULTIHOP|COMPOSE|SWAP|HYPERCORE/i.test(step.type)))) continue;
+    if (Array.isArray(quote.routeSteps) && (quote.routeSteps.length > 1 || quote.routeSteps.some(step => !step || /MULTIHOP|COMPOSE|SWAP|HYPERCORE/i.test(step.type)))) continue;
     for (const step of quote.userSteps.slice(0, 16)) {
       if (!step || step.type !== "TRANSACTION" || step.chainKey !== chain.chainKey || step.chainType !== "EVM") continue;
       const tx = (step as TransactionUserStep).transaction?.encoded;
@@ -185,6 +207,39 @@ export function extractOftCandidates(data: unknown, chain: BridgeChain, dstEid: 
     }
   }
   return [...candidates].slice(0, 8);
+}
+
+// A directory, quote provider or step builder can be unavailable independently.
+// Only discovery is optional. Never catch validation or quote errors here.
+async function optionalDiscovery<T>(load: () => Promise<T>) {
+  try {
+    return await load();
+  } catch (error) {
+    if ((error as { name?: string } | null)?.name === "AbortError") throw error;
+    return undefined;
+  }
+}
+
+class OftDeploymentMismatch extends Error {}
+
+function evmSeeds(chain: BridgeChain, token: BridgeToken, metadata?: LayerZeroOftListResponse) {
+  if (chain.chainType !== "EVM" || chain.chainKey !== token.chainKey) return [];
+  const candidates = new Set<Address>();
+  function add(value: unknown) {
+    if (typeof value !== "string" || !/^0x[0-9a-f]{40}$/i.test(value) || /^0x0{40}$/i.test(value)) return;
+    if (candidates.size < 16) candidates.add(value.toLowerCase() as Address);
+  }
+  add(token.address);
+  // A single matching side is enough to follow peers(). The other side may
+  // be missing, grouped separately or still indexed under an old adapter.
+  for (const entry of Object.values(metadata ?? {}).flat()) {
+    const deployment = entry.deployments?.[chain.chainKey];
+    if (entry.endpointVersion === "v2" && deployment &&
+        directOftAddressMatches("EVM", deployment.innerTokenAddress || deployment.address, token.address, chain.chainId))
+      add(deployment.address);
+  }
+  if (Array.isArray(token.oftAdapters)) token.oftAdapters.forEach(add);
+  return [...candidates];
 }
 
 async function discoverPeerMetadata(args: DirectOftQuoteArgs, hints: Address[] = [], allowReverse = true): Promise<LayerZeroOftListResponse> {
@@ -235,13 +290,13 @@ async function discoverPeerMetadata(args: DirectOftQuoteArgs, hints: Address[] =
     return { discovered };
   }
   if (args.srcChain.chainType !== "EVM" || !supportsDirectOftRoute("EVM", args.dstChain.chainType)) return {};
-  const seeds = [
-    ...new Set([args.srcToken.address, ...hints].filter((a) => isAddress(a)).map((a) => a.toLowerCase() as Address)),
-  ].map((address) => ({ address, local: args.srcChain, remote: args.dstChain, token: args.srcToken, remoteToken: args.dstToken }));
-  if (!hints.length && args.dstChain.chainType === "EVM" && isAddress(args.dstToken.address)) seeds.push({
-    address: args.dstToken.address, local: args.dstChain, remote: args.srcChain,
-    token: args.dstToken, remoteToken: args.srcToken,
-  });
+  const seeds = (hints.length ? hints : evmSeeds(args.srcChain, args.srcToken, args.metadata))
+    .map(address => ({ address, local: args.srcChain, remote: args.dstChain, token: args.srcToken, remoteToken: args.dstToken }));
+  if (!hints.length) {
+    for (const address of evmSeeds(args.dstChain, args.dstToken, args.metadata)) {
+      seeds.push({ address, local: args.dstChain, remote: args.srcChain, token: args.dstToken, remoteToken: args.srcToken });
+    }
+  }
   const results = await Promise.allSettled(seeds.map(async ({ address, local, remote, token, remoteToken }) => {
     const localEid = getLayerZeroV2EndpointId(local.chainKey)!;
     const remoteEid = getLayerZeroV2EndpointId(remote.chainKey)!;
@@ -321,7 +376,8 @@ export async function buildDirectOftQuote(
     return buildDirectStargateQuote(args);
   }
   if (args.stargateMode === "bus") throw new Error("No registered Stargate Bus route for these assets.");
-  const metadata = args.metadata ?? findSusdaiOftMetadata(args) ?? await args.fetchMetadata?.() ?? {};
+  const supplied = args.metadata ?? findKnownOftMetadata(args);
+  const metadata = mergeOftCatalogs(supplied ?? (args.fetchMetadata && await optionalDiscovery(args.fetchMetadata)));
   // Discovery and construction validate the same destination. Reuse reads only
   // inside this quote, including recursive mesh selection; execution starts fresh.
   const receiveReads = new Map<string, Promise<ReceiveState>>();
@@ -393,10 +449,22 @@ export async function buildDirectOftQuote(
       ]),
     ).values(),
   ];
+  // Retry stale registry mappings only for discovery. Explicit deployments,
+  // amount/fee checks and other execution constraints must remain binding.
+  if (!supplied && matches.length && args.discoverPeers) {
+    try {
+      return await buildDirectOftQuote({ ...args, discoverPeers: false });
+    } catch (error) {
+      if (!(error instanceof OftDeploymentMismatch)) throw error;
+      const corrected = await discoverPeerMetadata(args);
+      if (!corrected.discovered?.length) throw error;
+      return buildDirectOftQuote({ ...args, metadata: corrected, discoverPeers: false });
+    }
+  }
   if (!matches.length && args.discoverPeers) {
     let discovered = await discoverPeerMetadata(args);
     if (!discovered.discovered?.length && args.fetchDiscoveryQuote && srcChain.chainType === "EVM" && supportsDirectOftRoute("EVM", dstChain.chainType)) {
-      const discoveryResponse = await args.fetchDiscoveryQuote();
+      const discoveryResponse = await optionalDiscovery(args.fetchDiscoveryQuote);
       const quotes = (discoveryResponse as { quotes?: BridgeQuote[] } | null)?.quotes;
       if (Array.isArray(quotes) && !quotes.length) {
         throw new Error(`No direct OFT mesh verified for ${srcToken.symbol} from ${srcChain.shortName ?? srcChain.chainKey} to ${dstChain.shortName ?? dstChain.chainKey}; the bridge provider also returned no route. Choose another destination or bridge through a supported intermediate chain.`);
@@ -411,8 +479,8 @@ export async function buildDirectOftQuote(
           candidate.routeSteps[0]?.type === "OFT_V2",
         );
         if (quote) {
-          const { userSteps } = await args.fetchDiscoverySteps(quote.id);
-          hints = extractOftCandidates({ quotes: [{ ...quote, userSteps }] }, srcChain, dstEid);
+          const steps = await optionalDiscovery(() => args.fetchDiscoverySteps!(quote.id));
+          if (steps) hints = extractOftCandidates({ quotes: [{ ...quote, userSteps: steps.userSteps }] }, srcChain, dstEid);
         }
       }
       if (hints.length) discovered = await discoverPeerMetadata(args, hints);
@@ -422,7 +490,7 @@ export async function buildDirectOftQuote(
   }
   if (!matches.length)
     throw new Error(
-      "No direct OFT mesh found for these token addresses. You can enable Get quotes from third parties or import a custom OFT.",
+      "No direct OFT mesh could be verified for these token addresses. Check the selected networks or import a custom OFT.",
     );
   if (matches.length > 1) {
     const results = await Promise.allSettled(
@@ -433,10 +501,12 @@ export async function buildDirectOftQuote(
     const quotes = results.flatMap((result) =>
       result.status === "fulfilled" ? [result.value] : [],
     );
-    if (!quotes.length)
-      throw new Error(
-        `No verified direct OFT route. ${results.flatMap((result) => (result.status === "rejected" ? [String(result.reason)] : [])).join("; ")}`,
-      );
+    if (!quotes.length) {
+      const errors = results.flatMap(result => result.status === "rejected" ? [result.reason] : []);
+      const message = `No verified direct OFT route. ${errors.join("; ")}`;
+      if (errors.every(error => error instanceof OftDeploymentMismatch)) throw new OftDeploymentMismatch(message);
+      throw new Error(message);
+    }
     return quotes.sort((left, right) => {
       const difference =
         BigInt(right.dstAmount) - BigInt(left.dstAmount) ||
@@ -451,7 +521,7 @@ export async function buildDirectOftQuote(
     remoteEid: number,
   ): Promise<DirectOftAdapter> => {
     const address = deployments[chain.chainKey].address;
-    if (!isAddress(address)) throw new Error("Invalid OFT deployment address.");
+    if (!isAddress(address)) throw new OftDeploymentMismatch("Invalid OFT deployment address.");
     const call = <T>(
       abi: Abi,
       functionName: string,
@@ -478,7 +548,7 @@ export async function buildDirectOftQuote(
       call<Hex>(validationAbi, "enforcedOptions", [remoteEid, 1]),
     ]);
     if (!directOftAddressMatches("EVM", tokenAddress, token.address, chain.chainId))
-      throw new Error("On-chain OFT tokens do not match the selected assets.");
+      throw new OftDeploymentMismatch("On-chain OFT tokens do not match the selected assets.");
     const native = /^0x0{40}$/i.test(tokenAddress);
     const nativeErc20 = isNativeErc20Precompile(chain.chainId, tokenAddress);
     if ((native && approvalRequired) || (isNativeOftToken(token.address) && !native && !nativeErc20))
@@ -614,7 +684,7 @@ export async function buildDirectOftQuote(
   } else if (srcChain.chainType === "TON") {
     destination = await evmAdapter(dstChain, dstToken, srcEid);
     if (!nonEvmTokenMatches("TON", destination.peer, deployments[srcChain.chainKey].address))
-      throw new Error("TON source OFT does not match the EVM peer.");
+      throw new OftDeploymentMismatch("TON source OFT does not match the EVM peer.");
     source = await createTonSourceAdapter({ address: destination.peer, token: srcToken.address, selectedToken: srcToken,
       remoteEid: dstEid, from, to: recipient, amountLD: amount.toString(), checkBalance: args.simulate,
       loadQuote: args.loadTonSendQuote });
@@ -627,7 +697,7 @@ export async function buildDirectOftQuote(
     if (dstChain.chainType === "TON"
       ? !nonEvmTokenMatches("TON", destination.addressBytes32, deployments[dstChain.chainKey].address)
       : destination.addressBytes32.toLowerCase() !== nonEvmRecipient(dstChain.chainType, deployments[dstChain.chainKey].address).toLowerCase())
-      throw new Error("Destination OFT peer does not match the discovered deployment.");
+      throw new OftDeploymentMismatch("Destination OFT peer does not match the discovered deployment.");
   } else {
     const sourceIsSolana = srcChain.chainType === "SOLANA";
     const evm = await evmAdapter(
@@ -653,7 +723,7 @@ export async function buildDirectOftQuote(
     source.peer.toLowerCase() !== destination.addressBytes32.toLowerCase() ||
     destination.peer.toLowerCase() !== source.addressBytes32.toLowerCase()
   )
-    throw new Error("OFT peers do not match the selected deployments.");
+    throw new OftDeploymentMismatch("OFT peers do not match the selected deployments.");
   if (!hasReceiveGas(source.enforcedOptions))
     throw new Error("This OFT has no supported enforced receive gas option.");
   if (source.amountEncoding !== destination.amountEncoding) throw new Error("OFT message encodings do not match.");

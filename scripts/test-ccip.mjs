@@ -144,9 +144,12 @@ function loadRoute(name) {
   const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022 } });
   const commonJsModule = { exports: {} };
   new Script(outputText).runInNewContext({
-    module: commonJsModule, exports: commonJsModule.exports, URL,
+    module: commonJsModule, exports: commonJsModule.exports, URL, AbortSignal,
     require: id => {
       if (id === "next/server") return { NextResponse: { json: (...args) => Response.json(...args) } };
+      if (id === "@/lib/oft-catalog-server") return { getOftCatalog: async () => ({}) };
+      if (id === "@/lib/oft-catalog") return load("oft-catalog");
+      if (id === "@/lib/wormhole-catalog") return { getWormholeCatalog: async () => { throw new Error("offline"); }, wormholeNetworks: [] };
       if (id === "@/lib/ccip") return load("ccip");
       if (id === "@/lib/ccip-status") return load("ccip-status");
       if (id === "@/lib/cctp-bridge") return { mergeCctpTokens: tokens => tokens, cctpBridgeChains: () => [] };

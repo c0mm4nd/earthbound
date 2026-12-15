@@ -13,7 +13,7 @@ function load(name) {
   new Script(outputText).runInNewContext({ module: commonJsModule, exports: commonJsModule.exports, require: (id) => id.startsWith("./") ? load(id.slice(2)) : require(id) });
   return commonJsModule.exports;
 }
-const { buildDirectOftQuote, hasReceiveGas, extractOftCandidates } = load("direct-oft");
+const { buildDirectOftQuote, hasReceiveGas, extractOftCandidates, findKnownOftMetadata } = load("direct-oft");
 const { buildLayerZeroExecutorLzReceiveOption, layerZeroOftV2Abi } = load("custom-oft");
 const addr = (n) => `0x${n.toString(16).padStart(40, "0")}`;
 const nativeCurrency = { decimals: 18, symbol: "ETH" };
@@ -239,67 +239,85 @@ console.log("Discovery: nested OFT hints, token identity, reciprocal peers, fres
   console.log("Discovery: separate single-hop user steps recover verified adapters and reject unverified tokens.");
 }
 
-if (process.env.LIVE_AUSD_OFT === "1") {
-  const token = "0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a";
-  const adapter = "0x9CaB7Ede13dc56652E44D2404E969C212f22689b";
-  const monad = { ...srcChain, chainKey: "monad", chainId: 143, nativeCurrency: { decimals: 18, symbol: "MON" } };
-  const ethereum = { ...srcChain, chainId: 1 };
-  const clients = {
-    monad: createPublicClient({ transport: http("https://rpc.monad.xyz", { timeout: 15000, retryCount: 0 }) }),
-    ethereum: createPublicClient({ transport: http("https://eth.drpc.org", { timeout: 15000, retryCount: 0 }) }),
-  };
-  const api = "https://earthbound.web3resear.ch/api/bridge";
-  const amount = 100n * 10n ** 6n;
-  const post = async (path, payload) => {
-    const response = await fetch(`${api}/${path}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ provider: "stargate", ...payload }),
-      signal: AbortSignal.timeout(15000),
-    });
-    assert.equal(response.ok, true);
-    return response.json();
-  };
-  let stepsFetched = 0;
-  const quote = await buildDirectOftQuote({
-    srcChain: monad, dstChain: ethereum, amount, from: args.from, to: args.to,
-    srcToken: { ...dstToken, chainKey: "monad", address: token, symbol: "AUSD" },
-    dstToken: { ...dstToken, chainKey: "ethereum", address: token, symbol: "AUSD" },
-    discoverPeers: true,
-    fetchMetadata: async () => {
-      const query = new URLSearchParams({ contractAddresses: token, chainNames: "monad,ethereum" });
-      const response = await fetch(`${api}/oft-list?${query}`, { signal: AbortSignal.timeout(15000) });
-      assert.equal(response.ok, true);
-      return response.json();
-    },
-    fetchDiscoveryQuote: () => post("quotes", {
-      srcChainKey: "monad", dstChainKey: "ethereum", srcTokenAddress: token, dstTokenAddress: token,
-      srcWalletAddress: args.from, dstWalletAddress: args.to, amount: amount.toString(),
-      options: { amountType: "EXACT_SRC_AMOUNT", feeTolerance: { type: "PERCENT", amount: 0.5 }, dstNativeDropAmount: "0" },
-    }),
-    fetchDiscoverySteps: (quoteId) => {
-      stepsFetched++;
-      return post("build-user-steps", { quoteId });
-    },
-    read: ({ chain, ...request }) => clients[chain.chainKey].readContract(request),
-  });
-  assert.equal(quote.dstAmount, amount.toString());
-  assert.equal(quote.userSteps.length, 1);
-  const send = quote.userSteps[0].transaction.encoded;
-  assert.equal(send.to.toLowerCase(), adapter.toLowerCase());
-  const call = decodeFunctionData({ abi: layerZeroOftV2Abi, data: send.data });
-  assert.equal(call.functionName, "send");
-  assert.equal(call.args[0].dstEid, 30101);
-  assert.equal(call.args[0].amountLD, amount);
-  console.log(`AUSD mainnet read-only Monad → Ethereum: 100 received, fee ${quote.directOft.nativeFee} wei MON, steps requests ${stepsFetched}.`);
+{
+  const unavailable = async () => { throw new Error("Reload the page to continue."); };
+  const src = { ethereum: metadata.TEST[0].deployments.ethereum };
+  const dst = { arbitrum: metadata.TEST[0].deployments.arbitrum };
+  const entry = deployments => ({ endpointVersion: "v2", deployments });
+  const missing = { ...discoveryArgs, metadata: undefined, fetchMetadata: unavailable, fetchDiscoveryQuote: unavailable };
+  const fromCache = { ...missing, srcToken: { ...srcToken, oftAdapters: [addr(3)] } };
+  let calls = 0;
+  for (const options of [
+    fromCache, { ...missing, dstToken: { ...dstToken, oftAdapters: [addr(4)] } },
+    { ...missing, fetchMetadata: async () => ({ UNRELATED: [entry(src)] }) },
+    { ...missing, fetchMetadata: async () => ({ INVALID: [null, entry({ ethereum: {} })], OTHER: [entry(dst)] }) },
+    { ...missing, fetchMetadata: async () => ({ ONE: [entry(src)], TWO: [entry(dst)] }) },
+  ]) {
+    const result = await buildDirectOftQuote({ ...options, fetchDiscoveryQuote: async () => { calls++; return unavailable(); } });
+    assert.equal(result.userSteps.at(-1).transaction.encoded.to, addr(3));
+    assert.equal(result.dstAmount, "999800");
+  }
+  assert.equal(calls, 0);
+  await assert.rejects(buildDirectOftQuote(missing), /No direct OFT mesh/);
+  await assert.rejects(buildDirectOftQuote({ ...fromCache, dstToken: { ...dstToken, address: addr(9) } }), /No direct OFT mesh/);
+  wrongPeer = true;
+  await assert.rejects(buildDirectOftQuote(fromCache), /No direct OFT mesh/);
+  wrongPeer = false;
+  await assert.rejects(buildDirectOftQuote({ ...fromCache, fetchMetadata: async () => { throw Object.assign(new Error("cancelled"), { name: "AbortError" }); } }), /cancelled/);
+  const stale = { OLD: [entry({ ...src, arbitrum: { ...dst.arbitrum, address: addr(9) } })] };
+  const repaired = await buildDirectOftQuote({ ...missing, fetchMetadata: async () => stale, read });
+  assert.equal(repaired.userSteps.at(-1).transaction.encoded.to, addr(3));
+  await assert.rejects(buildDirectOftQuote({ ...missing, metadata: stale, read }), /OFT peers do not match/);
+  console.log("Directory outage, partial/split meshes, cached adapters, stale peers and rejection guards passed.");
 }
 
-// sUSDai uses a separate, issuer-published adapter on both networks. The
-// public metadata and initial API quote can omit it entirely.
-{
-  const token = "0x0B2b2B2076d95dda7817e785989fE353fe955ef9";
-  const adapter = "0xffB20098FD7B8E84762eea4609F299D101427f24";
+// Read-only coverage for unpinned assets absent from the experimental list.
+// Both metadata and provider calls fail. Use only the token selector's hints.
+if (process.env.LIVE_CATALOG_OFT === "1") {
+  const { supplementOftTokens } = load("oft-catalog");
+  const catalog = JSON.parse(readFileSync(new URL("../src/lib/oft-deployments.generated.json", import.meta.url)));
+  const clients = {
+    ethereum: createPublicClient({ transport: http("https://ethereum-rpc.publicnode.com", { timeout: 15000, retryCount: 1 }) }),
+    arbitrum: createPublicClient({ transport: http("https://arb1.arbitrum.io/rpc", { timeout: 15000, retryCount: 1 }) }),
+  };
+  const chains = [{ ...srcChain, chainId: 1 }, { ...dstChain, chainId: 42161 }];
+  const tokens = supplementOftTokens([], catalog, null, null);
+  const offline = async () => { throw new Error("offline"); };
+  for (const symbol of ["USDai", "reUSD", "USDSM"]) {
+    for (const [source, destination] of [chains, [...chains].reverse()]) {
+      const src = tokens.find(token => token.symbol === symbol && token.chainKey === source.chainKey);
+      const dst = supplementOftTokens([], catalog, source.chainKey, src.address)
+        .find(token => token.symbol === symbol && token.chainKey === destination.chainKey);
+      const route = { srcChain: source, dstChain: destination, srcToken: src, dstToken: dst,
+        amount: 100n * 10n ** BigInt(src.decimals), from: addr(5), to: addr(6), discoverPeers: true,
+        fetchMetadata: offline, fetchDiscoveryQuote: offline,
+        read: ({ chain, ...params }) => clients[chain.chainKey].readContract(params) };
+      assert.equal(findKnownOftMetadata(route), undefined);
+      const live = await buildDirectOftQuote(route);
+      assert.equal(live.routeSteps[0].type, "DIRECT_OFT");
+      assert.ok(BigInt(live.dstAmount) > 0n);
+      console.log(symbol, source.chainKey, "→", destination.chainKey, live.dstAmount, "fee", live.directOft.nativeFee);
+    }
+  }
+}
+
+// The OFT directory can be empty and the provider may require a browser
+// session. Both directions must work with RPC alone, including at 30k AUSD.
+for (const { symbol, token, adapter, decimals, units, remote, remoteEid, rpc, live } of [
+  {
+    symbol: "AUSD", token: "0x00000000eFE302BEAA2b3e6e1b18d08D69a9012a",
+    adapter: "0x9CaB7Ede13dc56652E44D2404E969C212f22689b", decimals: 6, units: 30_000n,
+    remote: { ...srcChain, chainKey: "monad", chainId: 143, nativeCurrency: { decimals: 18, symbol: "MON" } },
+    remoteEid: 30390, rpc: "https://rpc.monad.xyz", live: process.env.LIVE_AUSD_OFT,
+  },
+  {
+    symbol: "sUSDai", token: "0x0B2b2B2076d95dda7817e785989fE353fe955ef9",
+    adapter: "0xffB20098FD7B8E84762eea4609F299D101427f24", decimals: 18, units: 100n,
+    remote: { ...dstChain, chainId: 42161 },
+    remoteEid: 30110, rpc: "https://arb1.arbitrum.io/rpc", live: process.env.LIVE_SUSDAI_EVM_OFT,
+  },
+]) {
   const ethereum = { ...srcChain, chainId: 1 };
-  const arbitrum = { ...dstChain, chainId: 42161 };
   const unavailable = async () => { throw new Error("External OFT discovery should be skipped"); };
   const mockRead = async ({ address, functionName, args }) => {
     assert.equal(address, functionName === "decimals" ? token : adapter);
@@ -307,7 +325,7 @@ if (process.env.LIVE_AUSD_OFT === "1") {
       case "token": return token;
       case "peers": return padHex(adapter, { size: 32 });
       case "sharedDecimals": return 6;
-      case "decimals": return 18;
+      case "decimals": return decimals;
       case "approvalRequired": return false;
       case "enforcedOptions": return buildLayerZeroExecutorLzReceiveOption(200000n);
       case "quoteOFT": return [
@@ -318,20 +336,20 @@ if (process.env.LIVE_AUSD_OFT === "1") {
       default: throw new Error(functionName);
     }
   };
-  const clients = process.env.LIVE_SUSDAI_EVM_OFT === "1" ? {
-    arbitrum: createPublicClient({ transport: http("https://arb1.arbitrum.io/rpc", { timeout: 15000, retryCount: 0 }) }),
+  const clients = live === "1" ? {
+    [remote.chainKey]: createPublicClient({ transport: http(rpc, { timeout: 15000, retryCount: 0 }) }),
     ethereum: createPublicClient({ transport: http("https://ethereum-rpc.publicnode.com", { timeout: 15000, retryCount: 0 }) }),
   } : null;
-  const selectedToken = (chain) => ({ ...srcToken, chainKey: chain.chainKey, address: token, symbol: "sUSDai" });
-  for (const [source, destination, dstEid] of [[arbitrum, ethereum, 30101], [ethereum, arbitrum, 30110]]) {
-    const susdaiArgs = {
+  const selectedToken = (chain) => ({ ...srcToken, chainKey: chain.chainKey, address: token, symbol, decimals });
+  for (const [source, destination, dstEid] of [[remote, ethereum, 30101], [ethereum, remote, remoteEid]]) {
+    const routeArgs = {
       srcChain: source, dstChain: destination, srcToken: selectedToken(source), dstToken: selectedToken(destination),
-      amount: 100n * amount, from: addr(5), to: addr(6), read: mockRead, discoverPeers: true,
-      fetchMetadata: unavailable, fetchDiscoveryQuote: unavailable,
+      amount: units * 10n ** BigInt(decimals), from: addr(5), to: addr(6), read: mockRead, discoverPeers: true,
+      fetchMetadata: unavailable, fetchDiscoveryQuote: unavailable, fetchDiscoverySteps: unavailable,
     };
     const checkQuote = (quote) => {
       assert.equal(quote.routeSteps[0].type, "DIRECT_OFT");
-      assert.equal(quote.dstAmount, susdaiArgs.amount.toString());
+      assert.equal(quote.dstAmount, routeArgs.amount.toString());
       assert.equal(quote.userSteps.length, 1);
       const send = quote.userSteps[0].transaction.encoded;
       assert.equal(send.to, adapter);
@@ -339,21 +357,23 @@ if (process.env.LIVE_AUSD_OFT === "1") {
       const decoded = decodeFunctionData({ abi: layerZeroOftV2Abi, data: send.data });
       assert.equal(decoded.functionName, "send");
       assert.equal(decoded.args[0].dstEid, dstEid);
-      assert.equal(decoded.args[0].amountLD, susdaiArgs.amount);
+      assert.equal(decoded.args[0].amountLD, routeArgs.amount);
     };
-    checkQuote(await buildDirectOftQuote(susdaiArgs));
-    await assert.rejects(buildDirectOftQuote({ ...susdaiArgs, read: (request) =>
+    checkQuote(await buildDirectOftQuote(routeArgs));
+    await assert.rejects(buildDirectOftQuote({ ...routeArgs, read: (request) =>
       request.functionName === "peers" && request.chain === destination ? padHex(addr(9), { size: 32 }) : mockRead(request),
     }), /OFT peers do not match/);
-    await assert.rejects(buildDirectOftQuote({ ...susdaiArgs, dstChain: { ...destination, chainId: 8453 } }), /External OFT discovery should be skipped/);
-    await assert.rejects(buildDirectOftQuote({ ...susdaiArgs, dstToken: { ...susdaiArgs.dstToken, address: addr(9) } }), /External OFT discovery should be skipped/);
+    for (const invalid of [{ dstChain: { ...destination, chainId: 8453 } }, { dstToken: { ...routeArgs.dstToken, address: addr(9) } }]) {
+      assert.equal(findKnownOftMetadata({ ...routeArgs, ...invalid }), undefined);
+      await assert.rejects(buildDirectOftQuote({ ...routeArgs, ...invalid }), /No direct OFT mesh/);
+    }
     if (clients) {
-      const live = await buildDirectOftQuote({ ...susdaiArgs, read: ({ chain, ...request }) => clients[chain.chainKey].readContract(request) });
-      checkQuote(live);
-      console.log(`sUSDai mainnet read-only ${source.chainKey} → ${destination.chainKey}: 100 received, messaging fee ${live.directOft.nativeFee} wei.`);
+      const liveQuote = await buildDirectOftQuote({ ...routeArgs, read: ({ chain, ...request }) => clients[chain.chainKey].readContract(request) });
+      checkQuote(liveQuote);
+      console.log(`${symbol} mainnet read-only ${source.chainKey} → ${destination.chainKey}: ${units} quoted, messaging fee ${liveQuote.directOft.nativeFee} wei.`);
     }
   }
-  console.log("sUSDai direct OFT: both directions, provider-independent quoting, route identity and reciprocal peer guards passed.");
+  console.log(`${symbol} direct OFT: both directions, provider-independent quoting, route identity and reciprocal peer guards passed.`);
 }
 
 if (process.env.LIVE_SIERRA_OFT === "1") {

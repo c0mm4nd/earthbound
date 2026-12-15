@@ -21,6 +21,8 @@ export interface BridgeChain {
 }
 
 export interface BridgeToken {
+  // Discovery hints only. Verify the underlying token and both peers on-chain.
+  oftAdapters?: string[];
   bridgeProviders?: Array<"layerzero" | "ccip" | "cctp" | "wormhole">;
   wormhole?: string[];
   ccip?: { destinations: Array<{ chainKey: string; address: string }> };
@@ -209,6 +211,7 @@ export interface LayerZeroOftTransferResponse {
 }
 
 export interface LayerZeroOftListDeployment {
+  symbol?: string;
   details?: { oftProgramId?: string; mintAuthority?: string; oftPDA?: string; escrowTokenAccount?: string };
   address: string;
   localDecimals?: number;

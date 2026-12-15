@@ -4504,7 +4504,7 @@ export function BridgeApp() {
     setIsQuoting(false);
   }, [amountInput, destinationAddress, dstChainKey, dstTokenAddress, srcChainKey, srcTokenAddress, bridgeApiProvider, sourceWalletAddress, activeExternalWalletSession?.walletId, evmConnector?.uid, useApiRoutes]);
 
-  async function requestDirectQuote(simulate = false, stargateMode: "taxi" | "bus" = "taxi") {
+  async function requestDirectQuote(simulate = false, stargateMode: "taxi" | "bus" = "taxi", stargateQuotes?: Promise<BridgeQuoteResponse>) {
     if (!quoteRequestState.ready || !srcChain || !dstChain || !selectedSrcToken || !selectedDstToken) {
       throw new Error("Select tokens and enter a valid amount and recipient.");
     }
@@ -4517,7 +4517,7 @@ export function BridgeApp() {
       throw new Error(`Direct OFT cannot quote ${missingNetwork.name}: wallet/RPC support for chain ${missingNetwork.chainId} has not been configured.`);
     }
     const params = new URLSearchParams({
-      contractAddresses: selectedSrcToken.address,
+      contractAddresses: [...new Set([selectedSrcToken.address, selectedDstToken.address])].join(","),
       chainNames: `${srcChain.chainKey},${dstChain.chainKey}`,
     });
     return buildDirectOftQuote({
@@ -4525,7 +4525,8 @@ export function BridgeApp() {
       srcChain, dstChain, srcToken: selectedSrcToken, dstToken: selectedDstToken,
       fetchMetadata: () => queryClient.fetchQuery({
         queryKey: ["bridge", "direct-oft-metadata", params.toString()],
-        queryFn: () => fetchJson<LayerZeroOftListResponse>(`/api/bridge/oft-list?${params}`),
+        queryFn: () => fetchJson<LayerZeroOftListResponse>(`/api/bridge/oft-list?${params}`, { signal: AbortSignal.timeout(6500) }),
+        retry: false,
         staleTime: 60_000,
       }),
       amount: BigInt(quoteRequestState.payload.amount),
@@ -4547,7 +4548,7 @@ export function BridgeApp() {
         return client.getStorageAt({ address, slot });
       },
       discoverPeers: true,
-      fetchDiscoveryQuote: () => fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
+      fetchDiscoveryQuote: () => stargateQuotes ?? fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
         method: "POST",
         body: JSON.stringify({ ...quoteRequestState.payload, provider: "stargate" }),
       }),
@@ -4591,15 +4592,19 @@ export function BridgeApp() {
     try {
       const requests: Array<{ label: string; result: Promise<BridgeQuoteResponse> }> = [];
       const supportsExistingRoute = selectedSrcToken?.bridgeProviders?.includes("layerzero") && selectedDstToken?.bridgeProviders?.includes("layerzero");
-      if (supportsExistingRoute) requests.push({
-        label: "Other routes",
-        result: !useApiRoutes
-          ? requestDirectQuote().then(direct => ({ quotes: [direct] }))
-          : fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
+      // Third-party quotes are optional. Reuse a Stargate request when
+      // direct discovery needs a hint, even if the provider rejects it.
+      const otherRoutes = supportsExistingRoute && useApiRoutes
+        ? fetchJson<BridgeQuoteResponse>("/api/bridge/quotes", {
             method: "POST", headers: getBridgeApiRequestHeaders(bridgeApiProvider, layerZeroApiKey),
             body: JSON.stringify(quoteRequestState.payload),
-          }),
+          })
+        : undefined;
+      if (supportsExistingRoute && (!useApiRoutes || (srcChain && dstChain && supportsDirectOftRoute(srcChain.chainType, dstChain.chainType)))) requests.push({
+        label: "Direct OFT",
+        result: requestDirectQuote(false, "taxi", bridgeApiProvider === "stargate" ? otherRoutes : undefined).then(direct => ({ quotes: [direct] })),
       });
+      if (otherRoutes) requests.push({ label: "Other routes", result: otherRoutes });
       if (supportsExistingRoute && !useApiRoutes && srcChain && dstChain && selectedSrcToken && selectedDstToken &&
           findStargateRoute(srcChain, dstChain, selectedSrcToken, selectedDstToken)) requests.push({
         label: "Stargate Bus",
