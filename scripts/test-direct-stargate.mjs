@@ -140,10 +140,10 @@ test("Bera's zero fee and pool rewards remain in the quote", async () => {
   assert.match(reward.fees[1].description, /reward/);
 });
 
-test("nonzero insufficient allowance resets; sufficient allowance sends directly", async () => {
-  const reset = await buildDirectOftQuote(fixture("flow", "ethereum", { allowance: 1n }).args);
-  assert.equal(reset.userSteps.length, 3);
-  assert.equal(decodeFunctionData({ abi: erc20Abi, data: reset.userSteps[0].transaction.encoded.data }).args[1], 0n);
+test("nonzero insufficient allowance is replaced; sufficient allowance sends directly", async () => {
+  const replacement = await buildDirectOftQuote(fixture("flow", "ethereum", { allowance: 1n }).args);
+  assert.equal(replacement.userSteps.length, 2);
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: replacement.userSteps[0].transaction.encoded.data }).args[1], amount);
   const approved = await buildDirectOftQuote(fixture("flow", "ethereum", { allowance: amount }).args);
   assert.equal(approved.userSteps.length, 1);
 });
@@ -376,10 +376,9 @@ test("Tempo ERC-20 messaging fee is approved separately and never included in na
     if (r.address === feeToken) return { decimals: 6, symbol: "PathUSD", allowance: 1n }[r.functionName];
   } });
   const q = await buildDirectOftQuote(f.args);
-  assert.equal(q.userSteps.length, 4, "principal approval, fee reset, fee approval, send");
+  assert.equal(q.userSteps.length, 3, "principal approval, fee approval, send");
   assert.equal(q.userSteps[1].transaction.encoded.to, feeToken);
-  assert.equal(decodeFunctionData({ abi: erc20Abi, data: q.userSteps[1].transaction.encoded.data }).args[1], 0n);
-  assert.equal(decodeFunctionData({ abi: erc20Abi, data: q.userSteps[2].transaction.encoded.data }).args[1], 100n);
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: q.userSteps[1].transaction.encoded.data }).args[1], 100n);
   assert.equal(q.userSteps.at(-1).transaction.encoded.value, "0");
   assert.equal(q.fees[0].symbol, "PathUSD");
   assert.equal(q.fees[0].address, feeToken);
@@ -399,8 +398,8 @@ test("shared principal/fee token gets a combined allowance; zero fee needs no ex
     if (r.functionName === "symbol") return "USDC.e";
   } });
   const q = await buildDirectOftQuote(f.args);
-  assert.equal(q.userSteps.length, 3);
-  assert.equal(decodeFunctionData({ abi: erc20Abi, data: q.userSteps[1].transaction.encoded.data }).args[1], amount + 100n);
+  assert.equal(q.userSteps.length, 2);
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: q.userSteps[0].transaction.encoded.data }).args[1], amount + 100n);
   const zero = await buildDirectOftQuote(fixture("tempo", "ethereum", { allowance: amount, override: r => {
     if (r.functionName === "feeToken") return address(33);
     if (r.address === address(33)) return { decimals: 6, symbol: "PathUSD", allowance: 0n }[r.functionName];

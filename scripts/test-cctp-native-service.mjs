@@ -25,10 +25,10 @@ const load = createLoader({
 const { prepareNativeCctp } = load('cctp-native-service');
 const t = { sourceDomain: 0, destinationDomain: 27, sender: payer, recipient, amount: '1000000', maxFee: '0', finality: 2000, state: 'preparing' };
 
-test('EVM to Stellar uses exact reset/approval, then canonical forwarder hook and simulated burn', async () => {
-  const reset = await prepareNativeCctp(t, 'prepare', payer);
-  assert.equal(reset.prerequisite, true);
-  assert.equal(viem.decodeFunctionData({ abi: viem.erc20Abi, data: reset.step.transaction.encoded.data }).args[1], 0n);
+test('EVM to Stellar uses one exact approval, then canonical forwarder hook and simulated burn', async () => {
+  const replacement = await prepareNativeCctp(t, 'prepare', payer);
+  assert.equal(replacement.prerequisite, true);
+  assert.equal(viem.decodeFunctionData({ abi: viem.erc20Abi, data: replacement.step.transaction.encoded.data }).args[1], 1000000n);
   allowance = 0n;
   const approve = await prepareNativeCctp(t, 'prepare', payer);
   assert.equal(approve.prerequisite, true);
@@ -41,7 +41,7 @@ test('EVM to Stellar uses exact reset/approval, then canonical forwarder hook an
   assert.equal(decoded.functionName, 'depositForBurnWithHook');
   const target = load('cctp-native').cctpMintTarget(27, recipient);
   assert.equal(decoded.args[2], target.mintRecipient); assert.equal(decoded.args[4], target.destinationCaller); assert.equal(decoded.args[7], target.hook);
-  assert.equal(calls.length, 3, 'simulate reset, approval and actual burn before signing');
+  assert.equal(calls.length, 3, 'simulate replacement, initial approval and actual burn before signing');
 });
 
 test('changed account, network, pending intent and failed simulation stop plans before signing', async () => {
@@ -96,5 +96,5 @@ test('Arc to Stellar replaces a partial USDC allowance once and rechecks before 
   plan.step.transaction.encoded.data = load('cctp-evm').cctpApproveTransaction(arc, 0n).data;
   await assert.rejects(executeNativeCctp(arc, 'burn', payer, {
     assertContext() {}, persist() {}, request: async () => plan, send: async () => assert.fail('must not sign a revoke'),
-  }), /exact Arc USDC approval/);
+  }), /exact USDC approval/);
 });

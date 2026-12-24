@@ -66,7 +66,7 @@ const read = async ({ chain, functionName, args }) => {
 const input = { config, srcChain: ethereum, dstChain: avalanche, amount: 10n ** 18n, from: sender, to: addr(6), read };
 const quote = await buildCustomOftQuote(input);
 assert.equal(quote.dstAmount, '1000000', 'custom OFT must convert source to destination precision');
-assert.equal(quote.userSteps.length, 3, 'nonzero allowance resets before exact approval');
+assert.equal(quote.userSteps.length, 2, 'custom OFT plans an exact approval without a revoke');
 const send = decodeFunctionData({ abi: layerZeroOftV2Abi, data: quote.userSteps.at(-1).transaction.encoded.data });
 assert.equal(send.args[0].minAmountLD, 10n ** 18n);
 assert.equal(send.args[0].to, padHex(addr(6), { size: 32 }));

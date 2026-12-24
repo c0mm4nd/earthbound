@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { decodeFunctionData, toHex } from 'viem';
+import { decodeFunctionData, erc20Abi, toHex } from 'viem';
 import { load, evm, transfer, burnHash, claimHash, message, receipt, proof, iris, client } from './helpers/cctp-fixture.mjs';
 const { initiateCctpTransfer, monitorCctpTransfer, claimCctpTransfer, recoverCctpBurn, verifyCctpProof } = load('cctp-lifecycle');
 const { assertCctpMessage, selectCctpAttestation } = load('cctp-message');
@@ -8,8 +8,10 @@ const original = { ...transfer, sourceMessage: message(), burnHash };
 
 test('burn approves exact USDC, persists intent/hash before waiting, and verifies the source event', async () => {
   const events = [], saved = [], calls = [];
+  const rpc = client(0);
+  const source = client(0, { readContract: async args => args.functionName === 'allowance' ? 1n : rpc.readContract(args) });
   const result = await initiateCctpTransfer(transfer, {
-    source: client(0), destination: client(6), assertContext() {}, refreshFee: async () => 10000n,
+    source, destination: client(6), assertContext() {}, refreshFee: async () => 10000n,
     send: async (tx, kind) => { calls.push(tx); events.push('send:' + kind); return burnHash; },
     wait: async (_, kind) => { events.push('wait:' + kind); if (kind === 'burn') assert.equal(saved.at(-1).burnHash, burnHash); return receipt(); },
     persist: t => { saved.push(t); events.push('save:' + t.state); }, step() {},
@@ -17,6 +19,8 @@ test('burn approves exact USDC, persists intent/hash before waiting, and verifie
   assert.equal(result.state, 'attestation_pending');
   assert.equal(result.sourceMessage, message());
   assert.ok(events.indexOf('save:burn_pending') < events.indexOf('send:burn'));
+  assert.equal(calls.length, 2);
+  assert.equal(decodeFunctionData({ abi: erc20Abi, data: calls[0].data }).args[1], BigInt(transfer.amount));
   const burn = decodeFunctionData({ abi: evm.CCTP_ABI, data: calls.at(-1).data });
   assert.equal(burn.functionName, 'depositForBurn');
   assert.equal(burn.args[0], 100000000n);

@@ -100,7 +100,7 @@ provider.signTransaction = async tx => {
   altered.message.recentBlockhash = recipient;
   return altered;
 };
-await assert.rejects(() => executeSolanaUserSteps([fixture.step], payer), /changed the reviewed CCIP transaction/);
+await assert.rejects(() => executeSolanaUserSteps([fixture.step], payer), /changed the reviewed transaction/);
 console.log('CCIP Solana signed-message mutation is rejected before broadcast.');
 
 // Native 0G shares its existing W0G lane with Solana. SOL itself is not a

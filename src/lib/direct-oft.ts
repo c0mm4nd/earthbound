@@ -641,21 +641,7 @@ export async function buildDirectOftQuote(
           // Approve the quoted source debit, including OFT fees but excluding
           // dust left in the wallet. Destination receipts can be smaller.
           const approvalAmount = receipt.amountSentLD;
-          // Ethereum USDe inherits standard OpenZeppelin ERC20 approve and
-          // supports replacing a nonzero allowance. Bind this exception to the
-          // on-chain token identity, never a catalog symbol or chain label.
-          const canReplaceAllowance = chain.chainId === 1 &&
-            tokenAddress.toLowerCase() === "0x4c9edd5852cd905f086c759e8383e09bff1e68b3";
           if (allowance < approvalAmount) {
-            if (allowance > BigInt(0) && !canReplaceAllowance)
-              add(
-                "Reset OFT allowance",
-                buildCustomOftApprovalTransaction(
-                  tokenAddress,
-                  address,
-                  BigInt(0),
-                ),
-              );
             add(
               "Approve OFT",
               buildCustomOftApprovalTransaction(tokenAddress, address, approvalAmount),

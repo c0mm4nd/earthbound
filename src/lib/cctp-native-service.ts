@@ -3,7 +3,7 @@ import { Connection, VersionedTransaction } from "@solana/web3.js";
 import { createPublicClient, http, decodeFunctionResult, encodeFunctionData, erc20Abi, formatUnits, type Address, type Hex } from "viem";
 import { cctpNetwork } from "./cctp";
 import { cctpApi } from "./cctp-api";
-import { CCTP_ABI, cctpApprovalAmounts, cctpApproveTransaction, cctpEvm, cctpSourceMessage } from "./cctp-evm";
+import { CCTP_ABI, cctpApproveTransaction, cctpEvm, cctpSourceMessage } from "./cctp-evm";
 import { CCTP_CHAINS } from "./cctp-catalog";
 import { cctpAttesters } from "./cctp-message";
 import { nativeCctpBurnArgs, isCctpNativeHash } from "./cctp-native";
@@ -148,11 +148,10 @@ export async function prepareNativeCctp(t: CctpNativeTransfer, action: "prepare"
     else {
       const args = nativeCctpBurnArgs(t, domain), amount = BigInt(t.amount);
       const allowance = await client.readContract({ address: c.usdc as Address, abi: erc20Abi, functionName: "allowance", args: [payer as Address, c.messenger] });
-      const [approvalAmount] = cctpApprovalAmounts(domain, allowance, amount);
-      if (approvalAmount !== undefined) {
+      if (allowance < amount) {
         if (action === "burn") throw new Error("Confirm the USDC approval first.");
         prerequisite = true;
-        ({ to, data } = cctpApproveTransaction(t, approvalAmount));
+        ({ to, data } = cctpApproveTransaction(t, amount));
       } else {
         to = c.messenger;
         const base = [amount, t.destinationDomain, args.mintRecipient, c.usdc as Address, args.destinationCaller, BigInt(t.maxFee), t.finality] as const;

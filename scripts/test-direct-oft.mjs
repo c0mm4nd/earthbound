@@ -66,9 +66,9 @@ assert.equal(decoded.functionName, "send");
 assert.equal(decoded.args[0].amountLD, amount, "do not subtract a frontend fee");
 assert.equal(decoded.args[0].to, padHex(addr(6), { size: 32 }));
 allowance = 1n;
-const reset = await buildDirectOftQuote(args);
-assert.equal(reset.userSteps.length, 3);
-assert.equal(decodeFunctionData({ abi: erc20Abi, data: reset.userSteps[0].transaction.encoded.data }).args[1], 0n);
+const replacement = await buildDirectOftQuote(args);
+assert.equal(replacement.userSteps.length, 2);
+assert.equal(decodeFunctionData({ abi: erc20Abi, data: replacement.userSteps[0].transaction.encoded.data }).args[1], amount);
 allowance = amount;
 assert.equal((await buildDirectOftQuote(args)).userSteps.length, 1);
 receiveAmount = amount - amount / 5000n;
@@ -144,11 +144,11 @@ console.log("Direct OFT: amounts, fees, calldata, allowances, peers, gas, and un
   const feeResult = await buildDirectOftQuote(usdeArgs);
   assert.equal(decodeFunctionData({ abi: erc20Abi, data: feeResult.userSteps[0].transaction.encoded.data }).args[1], debit,
     "approval must cover source fees, not just the received amount");
-  assert.equal((await buildDirectOftQuote({ ...usdeArgs, srcChain: { ...usdeArgs.srcChain, chainId: 10 } })).userSteps.length, 3,
-    "the same token address on another chain must retain reset compatibility");
+  assert.equal((await buildDirectOftQuote({ ...usdeArgs, srcChain: { ...usdeArgs.srcChain, chainId: 10 } })).userSteps.length, 2,
+    "other chains also try the exact approval first");
   allowance = 1n;
-  assert.equal((await buildDirectOftQuote({ ...args, srcChain: { ...srcChain, chainId: 1 }, srcToken: { ...srcToken, symbol: "USDe" } })).userSteps.length, 3,
-    "a matching symbol must not bypass reset compatibility for other tokens");
+  assert.equal((await buildDirectOftQuote({ ...args, srcChain: { ...srcChain, chainId: 1 }, srcToken: { ...srcToken, symbol: "USDe" } })).userSteps.length, 2,
+    "token symbols do not select the approval strategy");
   allowance = amount;
   console.log("USDe approval: nonzero replacement, exact debit, dust, sufficient allowance, source fees and identity guards passed.");
 }

@@ -101,12 +101,6 @@ export function cctpBurnTransaction(t: CctpTransfer) {
     BigInt(t.amount), t.destinationDomain, pad(t.recipient as Address), source.usdc as Address, zeroHash, BigInt(t.maxFee), t.finality,
   ] }) };
 }
-// Arc's native USDC supports replacing an existing allowance. Both CCTP
-// executors must use the full burn amount, not the difference or unlimited approval.
-export function cctpApprovalAmounts(domain: number, allowance: bigint, amount: bigint) {
-  if (allowance >= amount) return [];
-  return allowance > BigInt(0) && domain !== 26 ? [BigInt(0), amount] : [amount];
-}
 export function cctpApproveTransaction(t: Pick<CctpTransfer, "sourceDomain">, amount: bigint) {
   const source = cctpEvm(t.sourceDomain);
   return { to: source.usdc as Address, value: BigInt(0), data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [source.messenger, amount] }) };

@@ -82,7 +82,8 @@ for (const allowance of [0n, 30n, 100n, 999n]) {
   const h = harness({ allowance });
   await executeCcipTransfer(quote, request, chain, address(5), h.deps);
   const approvals = h.events.filter(e => e[0] === "send" && e[1] === "approval");
-  assert.equal(approvals.length, allowance === 0n ? 1 : allowance < 100n ? 2 : 0);
+  assert.equal(approvals.length, allowance < 100n ? 1 : 0);
+  if (approvals.length) assert.equal(decodeFunctionData({ abi: erc20Abi, data: approvals[0][2].data }).args[1], 100n);
   assert.equal(h.events.filter(e => e[0] === "refresh").length, 2);
   assert.equal(h.events.filter(e => e[0] === "send" && e[1] === "bridge").length, 1);
   assert.equal(h.events.at(-1)[2], true);
@@ -130,7 +131,7 @@ assert.throws(() => normalizeCcipStatus({ data: [message, message] }, query), /M
 assert.throws(() => ccipStatusQuery("ccip:garbage", hash(4)));
 assert.throws(() => ccipStatusQuery(quote.id, "not-a-hash"));
 assert.throws(() => normalizeCcipStatus({}, query));
-console.log("CCIP execution: exact/reset approvals, local calldata, fresh fee checks, transfer binding, wallet changes, rejection, receipt timeout and destination status passed.");
+console.log("CCIP execution: exact approvals, local calldata, fresh fee checks, transfer binding, wallet changes, rejection, receipt timeout and destination status passed.");
 
 assert.equal(ccipTransactionValue(295, 123n), 1230000000000n);
 assert.equal(ccipTransactionValue(1, 123n), 123n);

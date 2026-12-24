@@ -16,7 +16,8 @@ import { SolanaPlatform, SolanaUnsignedTransaction } from "@wormhole-foundation/
 import { AptosPlatform, AptosUnsignedTransaction } from "@wormhole-foundation/sdk-aptos";
 import { SuiPlatform, SuiUnsignedTransaction } from "@wormhole-foundation/sdk-sui";
 import { TransactionMessage, VersionedTransaction, PublicKey } from "@solana/web3.js";
-import { decodeFunctionData, encodeFunctionData, erc20Abi, formatUnits, getAddress, isAddress, isHex, type Address } from "viem";
+import { formatUnits, getAddress, isAddress, isHex } from "viem";
+import { decodeApproval } from "./evm-approval";
 import { getWormholeCatalog, wormholeByKey, wormholeByChain, type WormholeGroup } from "./wormhole-catalog";
 import { assertWormholeTransfer, normalizeWormholeAmount, wormholeAddressKey, type WormholeIntent, type WormholeTransfer } from "./wormhole-record";
 import type { BridgeQuote, BridgeQuoteResponse, TransactionUserStep, TransactionPayload } from "./bridge-types";
@@ -443,17 +444,12 @@ export async function prepareWormholeTransfer(t: WormholeTransfer, action: "send
     ? (await ctx.getTokenBridge()).transfer(sender, await dst.getTokenAccount(recipient, dstToken), srcToken, amount)
     : (await ntt(ctx, source)).transfer(sender, amount, { chain: destination.chain, address: recipient }, manual);
   const steps = await approvedSteps(generator, sender.toString(), true);
-  const first = steps[0];
-  if (first?.chainType === "EVM" && first.transaction.encoded.data?.startsWith("0x095ea7b3")) {
-    const tx = first.transaction.encoded;
-    const { args: [spender] } = decodeFunctionData({ abi: erc20Abi, data: tx.data!, });
-    if (!tx.to || !same(tx.to, source.address)) throw new Error("Wormhole approval token does not match.");
-    const rpc = await ctx.getRpc() as Parameters<typeof EvmPlatform.chainFromRpc>[0];
-    const allowanceCall = encodeFunctionData({ abi: erc20Abi, functionName: "allowance", args: [sender.toString() as Address, spender as Address] });
-    if (BigInt(await rpc.call({ to: tx.to, data: allowanceCall })) > BigInt(0)) {
-      steps.unshift({ ...first, description: "Reset Wormhole allowance", transaction: { encoded: {
-        ...tx, data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [spender as Address, BigInt(0)] }),
-      } } });
+  for (const step of steps) {
+    if (step.chainType !== "EVM") continue;
+    const tx = step.transaction.encoded;
+    const approval = decodeApproval(tx);
+    if (approval && (!tx.to || !same(tx.to, source.address) || approval.amount !== amount || step === steps.at(-1))) {
+      throw new Error("Wormhole approval does not match the reviewed transfer.");
     }
   }
   const final = steps.at(-1);

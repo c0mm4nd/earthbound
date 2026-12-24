@@ -58,11 +58,11 @@ export async function executeNativeCctp(t: CctpNativeTransfer, operation: "burn"
     if (!plan.prerequisite) {
       return submitNative(t, operation, submitted => deps.send(step, submitted), deps);
     }
-    if (domain === 26 && operation === "burn") {
+    if (step.chainType === "EVM" && operation === "burn") {
       const expected = cctpApproveTransaction(t, BigInt(t.amount));
       const tx = step.transaction.encoded;
       if (action !== "prepare" || tx.to?.toLowerCase() !== expected.to.toLowerCase() || tx.data !== expected.data || BigInt(tx.value ?? "0") !== expected.value) {
-        throw new Error("Expected one exact Arc USDC approval for Circle CCTP.");
+        throw new Error("Expected one exact USDC approval for Circle CCTP.");
       }
     }
     deps.assertContext();
@@ -76,9 +76,8 @@ export async function executeNativeCctp(t: CctpNativeTransfer, operation: "burn"
       await (deps.pause?.() ?? new Promise(resolve => setTimeout(resolve, 2000)));
     }
     if (!confirmed) throw new Error("Preparation confirmation is pending. Check wallet activity before continuing.");
-    // After the single Arc or Stellar approval, require a fresh allowance
-    // check and burn simulation instead of requesting another approval.
-    if ((domain === 26 || domain === 27) && operation === "burn") action = "burn";
+    // Recheck the burn after approval instead of requesting a second approval.
+    if ((step.chainType === "EVM" || domain === 27) && operation === "burn") action = "burn";
   }
   throw new Error("CCTP preparation needs another status check.");
 }

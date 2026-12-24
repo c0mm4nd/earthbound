@@ -137,14 +137,11 @@ export async function executeCcipTransfer(quote: BridgeQuote, request: CcipQuote
   const allowance = reviewed.native ? amount : await deps.read(allowanceArgs);
   deps.assertContext();
   if (allowance < amount) {
-    // USDT and similar tokens require resetting a nonzero insufficient allowance.
-    for (const value of allowance > BigInt(0) ? [BigInt(0), amount] : [amount]) {
-      deps.step(value === BigInt(0) ? "Resetting token allowance" : "Approving transfer amount");
-      deps.assertContext();
-      const hash = await deps.send({ to: sourceToken, value: BigInt(0), data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [reviewed.router as Address, value] }) }, "approval");
-      await deps.wait(hash, "approval");
-      deps.assertContext();
-    }
+    deps.step("Approving transfer amount");
+    deps.assertContext();
+    const hash = await deps.send({ to: sourceToken, value: BigInt(0), data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [reviewed.router as Address, amount] }) }, "approval");
+    await deps.wait(hash, "approval");
+    deps.assertContext();
   }
   deps.step("Checking CCIP fee and transfer amount");
   const fresh = await refresh();

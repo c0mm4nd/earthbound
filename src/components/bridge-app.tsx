@@ -68,6 +68,7 @@ import {
   validateAddressForChainType,
 } from "@/lib/bridge-chain-utils";
 import { assertExecutionPlan, assertSuccessfulEvmReceipt } from "@/lib/execution-safety";
+import { isApprovalData, normalizeApiApprovals, simulateApproval } from "@/lib/evm-approval";
 import { buildCustomOftQuote } from "@/lib/custom-oft-quote";
 import { bridgeTokenKey, ccipTransferKey, supportsCcipPair } from "@/lib/ccip";
 import { nativeConversionTransaction } from "@/lib/ccip-wrapped-native";
@@ -3421,19 +3422,33 @@ export function BridgeApp() {
         throw new Error("Wallet account or network changed. Review the transfer again.");
       const client = getPublicClient(wagmiConfig, { chainId: chain.chainId });
       if (!client) throw new Error("No RPC configured for the source chain.");
-      await client.call({ account: transaction.from, to: transaction.to, data: transaction.data, value: transaction.value ?? BigInt(0) });
-      assertContext();
-      const afterSimulation = getAccount(wagmiConfig);
-      if (afterSimulation.address?.toLowerCase() !== transaction.from.toLowerCase() || afterSimulation.chainId !== chain.chainId)
-        throw new Error("Wallet account or network changed during simulation. Review the transfer again.");
-      return sendTransaction(wagmiConfig, {
-        account: transaction.from,
-        chainId: chain.chainId as SupportedChainId,
-        to: transaction.to,
-        data: transaction.data,
-        value: transaction.value ?? BigInt(0),
-        gas: transaction.gas,
-      });
+      const simulate = async (data?: Hex) => (await client.call({
+        account: transaction.from, to: transaction.to, data, value: transaction.value ?? BigInt(0),
+      })).data;
+      const submit = (data?: Hex, gas?: bigint) => {
+        assertContext();
+        const current = getAccount(wagmiConfig);
+        if (current.address?.toLowerCase() !== transaction.from.toLowerCase() || current.chainId !== chain.chainId)
+          throw new Error("Wallet account or network changed during simulation. Review the transfer again.");
+        return sendTransaction(wagmiConfig, {
+          account: transaction.from, chainId: chain.chainId as SupportedChainId,
+          to: transaction.to, data, value: transaction.value ?? BigInt(0), gas,
+        });
+      };
+      if (isApprovalData(transaction.data)) {
+        await simulateApproval(chain.chainId, transaction, {
+          simulate,
+          allowance: (token, spender) => client.readContract({ address: token, abi: erc20Abi, functionName: "allowance", args: [transaction.from, spender] }),
+          resetAndWait: async data => {
+            pushExecutionNotification({ tone: "neutral", title: "Token requires an allowance reset",
+              message: "Confirm the reset before approving the transfer amount." });
+            await waitForEvmTransaction(chain, await submit(data));
+          },
+        });
+      } else {
+        await simulate(transaction.data);
+      }
+      return submit(transaction.data, transaction.gas);
     }
 
     throw new Error(`No verified RPC configured for ${chain.shortName}.`);
@@ -5085,6 +5100,12 @@ export function BridgeApp() {
           await switchEvmChain(srcChain);
         }
 
+        if (!isDirectOft) {
+          resolvedUserSteps = await normalizeApiApprovals(resolvedUserSteps, quoteRequestState.payload.srcTokenAddress,
+            BigInt(quoteRequestState.payload.amount), (token, spender) => readEvmContractForChain<bigint>({
+              chain: srcChain, address: token, abi: erc20Abi, functionName: "allowance", args: [address, spender],
+            }));
+        }
         for (const [index, step] of resolvedUserSteps.entries()) {
           assertCurrentExecutionContext();
           if (isTransactionStep(step) && step.chainType === "EVM") {

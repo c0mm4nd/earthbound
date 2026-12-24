@@ -166,7 +166,6 @@ export async function buildDirectStargateQuote(args: DirectOftQuoteArgs): Promis
   });
   const approve = (token: Address, current: bigint, required: bigint, label: string) => {
     if (current >= required) return;
-    if (current > BigInt(0)) add(`Reset ${label} allowance`, buildCustomOftApprovalTransaction(token, route.source.address, BigInt(0)));
     add(`Approve ${label}`, buildCustomOftApprovalTransaction(token, route.source.address, required));
   };
   const sharedFeeToken = feeToken && sameAddress(feeToken, route.source.token);
