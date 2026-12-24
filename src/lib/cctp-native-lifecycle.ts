@@ -11,7 +11,7 @@ export interface CctpNativeMonitor {
   circleProof(t: CctpNativeTransfer): Promise<CctpNativeProof | null>;
   destinationAttesters(): Promise<{ domain: number; threshold: number; enabledAttesters: string[] }>;
   nonceUsed(nonce: Hex): Promise<boolean>;
-  claimReceipt(hash: string): Promise<ReceiptState>;
+  claimReceipt(hash: string): Promise<ReceiptState | { stellarNotFoundAt: number }>;
 }
 const rejected = (error: unknown) => Boolean(error && typeof error === "object" && ("code" in error && error.code === 4001 || "name" in error && error.name === "UserRejectedRequestError"));
 
@@ -30,8 +30,22 @@ export async function monitorNativeCctp(t: CctpNativeTransfer, deps: CctpNativeM
   if (await deps.nonceUsed(nonce)) return { transfer: { ...t, state: "complete" } };
   if (t.state === "claim_pending" && !t.claimHash) return { transfer: t };
   if (t.claimHash) {
-    if (await deps.claimReceipt(t.claimHash) !== "failed") return { transfer: { ...t, state: "claim_pending" } };
-    t = { ...t, claimHash: undefined };
+    const receipt = await deps.claimReceipt(t.claimHash);
+    if (typeof receipt === "object" && t.destinationDomain === 27) {
+      // Older claims used a 120s timeout but did not persist their maxTime.
+      // Allow the full validity window from first observation for those records.
+      const maxTime = t.stellarClaimMaxTime ?? Math.ceil(Date.now() / 1000) + 120;
+      if (!(receipt.stellarNotFoundAt > maxTime)) {
+        return { transfer: { ...t, state: "claim_pending", stellarClaimMaxTime: maxTime } };
+      }
+      // The ledger advanced between the nonce and receipt reads. Check again
+      // before offering a new signature. Never resubmit a claim automatically.
+      if (await deps.nonceUsed(nonce)) return { transfer: { ...t, state: "complete" } };
+      t = { ...t, expiredStellarClaimHash: t.claimHash };
+    } else if (receipt !== "failed") {
+      return { transfer: { ...t, state: "claim_pending" } };
+    }
+    t = { ...t, claimHash: undefined, stellarClaimMaxTime: undefined };
   }
   return { transfer: { ...t, state: "ready" }, proof };
 }

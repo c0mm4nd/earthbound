@@ -100,7 +100,12 @@ export function nativeCctpMonitor(t: CctpNativeTransfer): CctpNativeMonitor {
     sourceReceipt: transfer => source.receipt(transfer.burnHash!, true),
     circleProof: async transfer => (proof = await nativeCircleProof(transfer)),
     destinationAttesters: () => destination.attesters(proof ?? undefined),
-    nonceUsed: nonce => destination.nonceUsed(nonce), claimReceipt: async hash => (await destination.receipt(hash)).state,
+    nonceUsed: nonce => destination.nonceUsed(nonce),
+    claimReceipt: async hash => {
+      const receipt = await destination.receipt(hash);
+      if ("stellarNotFoundAt" in receipt && typeof receipt.stellarNotFoundAt === "number") return { stellarNotFoundAt: receipt.stellarNotFoundAt };
+      return receipt.state;
+    },
   };
 }
 async function currentFee(t: CctpNativeTransfer) {
@@ -182,5 +187,7 @@ export async function prepareNativeCctp(t: CctpNativeTransfer, action: "prepare"
     return { transfer: t, step: nativeCctpStep(domain, { calls: proof ? [cctpStarknetClaimCall(t.recipient, proof.message, proof.attestation)] : cctpStarknetBurnCalls(t) }) };
   }
   const { prepareCctpStellarTransaction } = await import("./cctp-stellar-service");
-  return { transfer: t, prerequisite: action === "prepare", step: nativeCctpStep(domain, { serializedTransaction: await prepareCctpStellarTransaction(t, payer, action, proof) }) };
+  const { serializedTransaction, maxTime } = await prepareCctpStellarTransaction(t, payer, action, proof);
+  if (claim) t = { ...t, stellarClaimMaxTime: maxTime, expiredStellarClaimHash: undefined };
+  return { transfer: t, prerequisite: action === "prepare", step: nativeCctpStep(domain, { serializedTransaction }) };
 }

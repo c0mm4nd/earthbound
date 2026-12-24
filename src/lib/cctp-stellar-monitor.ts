@@ -19,12 +19,16 @@ export function createCctpStellarMonitor(server: ReadServer = new rpc.Server(CCT
     return scValToNative(result.result.retval) as unknown;
   }
   return {
-    async receipt(hash: string, includeMessage = false): Promise<{ state: "pending" | "failed" | "confirmed"; message?: Hex }> {
+    async receipt(hash: string, includeMessage = false): Promise<{ state: "pending" | "failed" | "confirmed"; message?: Hex; stellarNotFoundAt?: number }> {
       if (!isCctpNativeHash(27, hash)) throw new Error("Invalid Stellar CCTP transaction hash.");
       await mainnet();
       const tx = await server.getTransaction(hash);
       if (tx.txHash.toLowerCase() !== hash.toLowerCase()) throw new Error("Stellar receipt hash mismatch.");
-      if (tx.status === rpc.Api.GetTransactionStatus.NOT_FOUND) return { state: "pending" };
+      if (tx.status === rpc.Api.GetTransactionStatus.NOT_FOUND) {
+        const closed = Number(tx.latestLedgerCloseTime);
+        if (!Number.isSafeInteger(closed) || closed <= 0) throw new Error("Stellar RPC did not return a valid ledger close time.");
+        return { state: "pending", stellarNotFoundAt: closed };
+      }
       if (tx.status === rpc.Api.GetTransactionStatus.FAILED) return { state: "failed" };
       const envelope = TransactionBuilder.fromXDR(tx.envelopeXdr, Networks.PUBLIC);
       if (Buffer.from(envelope.hash()).toString("hex") !== hash.toLowerCase()) throw new Error("Stellar envelope hash mismatch.");

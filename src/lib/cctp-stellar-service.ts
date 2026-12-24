@@ -18,7 +18,15 @@ export async function prepareCctpStellarTransaction(t: CctpNativeTransfer, payer
     if (!Number.isSafeInteger(latestLedger) || latestLedger < 1) throw new Error("Stellar RPC did not return a valid ledger number.");
     return cctpStellarBurnOperations(t, latestLedger + 120)[action === "prepare" ? "approve" : "burn"];
   }
-  const [account, operation] = await Promise.all([server.getAccount(payer), buildOperation()]);
-  const tx = new TransactionBuilder(account, { networkPassphrase: Networks.PUBLIC, fee: "100" }).addOperation(operation).setTimeout(120).build();
-  return (await server.prepareTransaction(tx)).toXDR();
+  const [account, operation, stats] = await Promise.all([
+    server.getAccount(payer), buildOperation(), action === "claim" ? server.getFeeStats().catch(() => null) : null,
+  ]);
+  // Cap the inclusion bid at 0.0001 XLM. The SDK adds the simulated resource fee.
+  const bid = Number(stats?.sorobanInclusionFee?.p95);
+  const fee = Number.isSafeInteger(bid) ? Math.min(1000, Math.max(100, bid)) : 100;
+  const tx = new TransactionBuilder(account, { networkPassphrase: Networks.PUBLIC, fee: String(fee) }).addOperation(operation).setTimeout(120).build();
+  const prepared = await server.prepareTransaction(tx);
+  const maxTime = Number(prepared.timeBounds?.maxTime);
+  if (!Number.isSafeInteger(maxTime) || maxTime <= 0) throw new Error("Missing Stellar transaction expiry.");
+  return { serializedTransaction: prepared.toXDR(), maxTime };
 }

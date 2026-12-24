@@ -33,7 +33,9 @@ export async function submitCctpStellarTransaction(encoded: string, expectedAcco
   lifecycle.submitted?.(hash);
   const result = await deps.server.sendTransaction(transaction);
   if (result.hash.toLowerCase() !== hash) throw new Error("Stellar broadcast hash mismatch; check wallet activity before retrying.");
-  if (result.status !== "PENDING" && result.status !== "DUPLICATE") throw new Error("Stellar did not accept this CCTP transaction. Check its status before retrying.");
+  if (result.status !== "PENDING" && result.status !== "DUPLICATE") {
+    throw new Error(`Stellar did not accept this transaction (${result.errorResult?.result.type ?? result.status}). Check its status before retrying.`);
+  }
   return hash;
 }
 

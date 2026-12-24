@@ -55,6 +55,9 @@ assert.equal(broadcasts, 1);
 mutate = false;
 await assert.rejects(() => submit(encoded, account, { submitted() { throw Error('storage full'); } }, { wallet, server }), /storage/);
 assert.equal(broadcasts, 1, 'no broadcast if the signed hash cannot be saved');
+await assert.rejects(submit(encoded, account, {}, { wallet, server: { ...server,
+  sendTransaction: async () => ({ hash, status: 'ERROR', errorResult: { result: { type: 'txInsufficientFee' } } }),
+} }), /txInsufficientFee/);
 console.log('CCTP Stellar wallet: Freighter network/account binding, signed-message integrity and hash persistence before broadcast passed.');
 
 const { xdr, nativeToScVal } = await import('@stellar/stellar-sdk');
@@ -66,18 +69,21 @@ const service = createLoader({
     async getNetwork() { return { passphrase: Networks.PUBLIC }; }
     async getAccount(id) { return new Account(id, '1'); }
     async getLatestLedger() { throw Error('LedgerHeader.scpValue.ext.v: unknown enum value 3'); }
+    async getFeeStats() { return { sorobanInclusionFee: { p95: '200' } }; }
     async getHealth() { ledgerReads++; return { latestLedger: height }; }
     async prepareTransaction(tx) { return tx; }
   } } },
 })('cctp-stellar-service');
 const claimIntent = intent(26, { destinationDomain: 27, recipient: stellar });
-const claimXdr = await service.prepareCctpStellarTransaction(claimIntent, stellar, 'claim', proof);
+const { serializedTransaction: claimXdr, maxTime } = await service.prepareCctpStellarTransaction(claimIntent, stellar, 'claim', proof);
 const claimTx = TransactionBuilder.fromXDR(claimXdr, Networks.PUBLIC);
+assert.equal(maxTime, Number(claimTx.timeBounds.maxTime));
+assert.equal(claimTx.fee, '200');
 assert.equal(claimTx.operations[0].func.invokeContract.functionName.toString(), 'mint_and_forward');
 assert.equal(claimTx.signatures.length, 0);
 assert.equal(ledgerReads, 0, 'claim needs no ledger header or height');
 await assert.rejects(service.prepareCctpStellarTransaction(claimIntent, stellar, 'claim'), /proof/);
-const approvalXdr = await service.prepareCctpStellarTransaction(intent(27), stellar, 'prepare');
+const { serializedTransaction: approvalXdr } = await service.prepareCctpStellarTransaction(intent(27), stellar, 'prepare');
 const approvalTx = TransactionBuilder.fromXDR(approvalXdr, Networks.PUBLIC);
 assert.equal(scValToNative(approvalTx.operations[0].func.invokeContract.args[3]), height + 120);
 height = 0;
@@ -88,7 +94,7 @@ const event = () => xdr.ContractEvent.fromXdrObject({ ext: { v: 0 }, contractId:
   body: { v: 0, v0: { topics: [nativeToScVal('message_sent', { type: 'symbol' }).toXdrObject()], data: nativeToScVal({ message: Buffer.from(proof.message.slice(2), 'hex') }).toXdrObject() } } });
 const monitor = createCctpStellarMonitor({
   getNetwork: async () => ({ passphrase: rpcNetwork }),
-  getTransaction: async () => ({ txHash: receiptHash, status: receiptStatus, envelopeXdr: encoded, events: { contractEventsXdr: [[event()]] } }),
+  getTransaction: async () => ({ txHash: receiptHash, status: receiptStatus, latestLedgerCloseTime: '1798139355', envelopeXdr: encoded, events: { contractEventsXdr: [[event()]] } }),
   simulateTransaction: async tx => {
     const call = tx.operations[0].func.invokeContract;
     const value = { get_local_domain: 27, get_version: 1, get_signature_threshold: 1, get_num_enabled_attesters: 1,
@@ -101,6 +107,7 @@ assert.equal(await monitor.nonceUsed('0x' + '01'.repeat(32)), true);
 assert.equal((await monitor.receipt(hash, true)).message, proof.message);
 emitter = n.CCTP_STELLAR.forwarder; await assert.rejects(() => monitor.receipt(hash, true), /Circle/);
 receiptStatus = 'NOT_FOUND'; assert.equal((await monitor.receipt(hash)).state, 'pending');
+assert.equal((await monitor.receipt(hash)).stellarNotFoundAt, 1798139355);
 receiptStatus = 'FAILED'; assert.equal((await monitor.receipt(hash)).state, 'failed');
 receiptHash = 'b'.repeat(64); await assert.rejects(() => monitor.receipt(hash), /hash/);
 rpcNetwork = Networks.TESTNET; await assert.rejects(() => monitor.attesters(), /mainnet/);

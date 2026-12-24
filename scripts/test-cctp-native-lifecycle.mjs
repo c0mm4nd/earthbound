@@ -5,7 +5,7 @@ import { attester } from './helpers/cctp-fixture.mjs';
 import { load, intent, wallet, stellar, evm } from './helpers/cctp-native-fixture.mjs';
 const binding = load('cctp-native-proof'), native = load('cctp-native'), lifecycle = load('cctp-native-lifecycle');
 const hashFor = d => d === 5 ? '2'.repeat(88) : d === 8 ? wallet : d === 27 ? 'a'.repeat(64) : '0x' + '01'.repeat(32);
-const address = d => d === 5 ? wallet : d === 27 ? stellar : d === 0 ? evm : '0x123';
+const address = d => d === 5 ? wallet : d === 27 ? stellar : d === 0 || d === 26 ? evm : '0x123';
 async function fixture(source, destination) {
   const t = { ...intent(source, { destinationDomain: destination, sender: address(source), recipient: address(destination), amount: '1000000', maxFee: '100' }), state: 'attestation_pending', burnHash: hashFor(source) };
   const target = native.cctpMintTarget(destination, t.recipient), raw = Buffer.alloc(376 + (target.hook.length - 2) / 2);
@@ -35,6 +35,31 @@ test('all 30 directed family pairs bind USDC identity, Stellar hooks and destina
   }
 });
 const awaitableSet = domain => ({ domain, threshold: 1, enabledAttesters: [attester.address] });
+
+test('Arc to Stellar reopens only expired, missing claims with an unused nonce', async () => {
+  const { t, deps } = await fixture(26, 27);
+  const pending = { ...t, state: 'claim_pending', claimHash: hashFor(27) };
+  let closed = Math.floor(Date.now() / 1000);
+  const check = (item, overrides = {}) => lifecycle.monitorNativeCctp(item, {
+    ...deps, claimReceipt: async () => ({ stellarNotFoundAt: closed }), ...overrides,
+  });
+  const legacy = (await check(pending)).transfer;
+  assert.equal(legacy.state, 'claim_pending');
+  assert.ok(legacy.stellarClaimMaxTime >= closed + 120);
+  closed = legacy.stellarClaimMaxTime;
+  assert.equal((await check(legacy)).transfer.state, 'claim_pending');
+  closed++;
+  const retry = (await check(legacy)).transfer;
+  assert.equal(retry.state, 'ready');
+  assert.equal(retry.claimHash, undefined);
+  assert.equal(retry.stellarClaimMaxTime, undefined);
+  assert.equal(retry.expiredStellarClaimHash, pending.claimHash);
+  assert.equal(retry.burnHash, t.burnHash);
+  let reads = 0;
+  assert.equal((await check(legacy, { nonceUsed: async () => ++reads === 2 })).transfer.state, 'complete');
+  assert.equal((await check(legacy, { claimReceipt: async () => 'confirmed' })).transfer.state, 'claim_pending');
+  await assert.rejects(check(legacy, { claimReceipt: async () => { throw Error('RPC down'); } }), /RPC down/);
+});
 
 test('native submission persists intent/hash before waits and never retries an ambiguous wallet response', async () => {
   for (const domain of [5, 8, 9, 25, 27]) {

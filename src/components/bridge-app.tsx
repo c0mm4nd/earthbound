@@ -1431,6 +1431,13 @@ function getExecutionPhaseLabel(phase: ExecutionPhase) {
   return "Idle";
 }
 
+function showCctpRecovery(item: ExecutionHistoryItem) {
+  const transfer = item.cctpNative ?? item.cctp;
+  if (!transfer) return false;
+  if (item.cctpNative?.destinationDomain === 27 && transfer.state === "claim_pending" && transfer.claimHash) return false;
+  return !transfer.burnHash || transfer.state === "burn_pending" || transfer.state === "claim_pending";
+}
+
 function getExecutionHistoryStatus(item: ExecutionHistoryItem) {
   if (item.wormhole) return WORMHOLE_STATES[item.wormhole.state];
   if (item.cctpNative) return CCTP_STATE_LABELS[item.cctpNative.state];
@@ -3789,7 +3796,9 @@ export function BridgeApp() {
         const { isCctpNativeHash } = await import("@/lib/cctp-native");
         const hash = cctpRecoveryHash.trim(), claim = transfer.state === "claim_pending";
         if (!isCctpNativeHash(claim ? transfer.destinationDomain : transfer.sourceDomain, hash)) throw new Error("Enter this network's transaction hash from wallet activity.");
-        transfer = { ...transfer, ...(claim ? { claimHash: hash } : { burnHash: hash }) };
+        transfer = { ...transfer, ...(claim ? {
+          claimHash: hash, stellarClaimMaxTime: transfer.claimHash === hash ? transfer.stellarClaimMaxTime : undefined,
+        } : { burnHash: hash }) };
       }
       const result = await requestNativeCctp<{ transfer: CctpNativeTransfer }>(transfer, action === "renew" ? "renew" : "status");
       transfer = result.transfer; saveNativeCctpTransfer(item.id, transfer);
@@ -3808,7 +3817,13 @@ export function BridgeApp() {
         persist: next => saveNativeCctpTransfer(item.id, next, true),
         send: (step, submitted) => sendNativeCctpStep(step, payer, assertContext, submitted),
       });
-    } catch (error) { updateExecutionHistoryItem(item.id, { error: getErrorMessage(error) }); }
+    } catch (error) {
+      const message = getErrorMessage(error);
+      updateExecutionHistoryItem(item.id, { error: message });
+      if (action === "claim" && item.cctpNative.destinationDomain === 27) {
+        pushExecutionNotification({ tone: "danger", title: "Stellar claim not confirmed", message, persistent: true });
+      }
+    }
     finally { cctpMonitoringRef.current = false; if (action === "claim") executionLockRef.current = false; if (!background) setCheckingHistoryId(null); }
   }
 
@@ -6380,6 +6395,12 @@ export function BridgeApp() {
                         <span>{formatTimeLabel(item.createdAt)} · {formatHistoryRouteLabel(item.routeLabel)}</span>
                       </p>
                       {item.currentStep ? <p className="mt-2 break-words text-xs leading-5 text-white/60">{formatExecutionCopy(item.currentStep)}</p> : null}
+                      {item.cctpNative?.state === "claim_pending" && item.cctpNative.stellarClaimMaxTime && item.cctpNative.claimHash ? (
+                        <p className="mt-2 text-xs text-white/70">Checking Stellar for the claim. If it is still missing after {new Date(item.cctpNative.stellarClaimMaxTime * 1000).toLocaleTimeString()}, we’ll check whether you can retry.</p>
+                      ) : null}
+                      {item.cctpNative?.state === "ready" && item.cctpNative.expiredStellarClaimHash ? (
+                        <p className="mt-2 text-xs text-amber-200">The previous Stellar claim expired without confirmation. Select Claim USDC to sign a new claim. Do not send USDC again.</p>
+                      ) : null}
                       {item.error ? <p className="mt-2 line-clamp-2 break-words text-xs leading-5 text-amber-200/80">{formatExecutionCopy(item.error)}</p> : null}
                       <div className="mt-2 flex flex-wrap items-center gap-3 text-xs">
                         {item.stargateBus && item.phase !== "error" ? (
@@ -6415,7 +6436,7 @@ export function BridgeApp() {
                             <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleCctpHistory(item, "claim")} className="rounded-full bg-white px-2.5 py-1.5 text-black disabled:opacity-40">Claim USDC</button>
                             <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleCctpHistory(item, "renew")} className="rounded-full border border-white/15 px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-40">Refresh proof</button>
                           </> : null}
-                          {(!(item.cctpNative ?? item.cctp)!.burnHash || ["burn_pending", "claim_pending"].includes((item.cctpNative ?? item.cctp)!.state)) ? <div className="w-full space-y-2">
+                          {showCctpRecovery(item) ? <div className="w-full space-y-2">
                             <input aria-label="CCTP recovery transaction hash" value={cctpRecoveryHash} onChange={event => setCctpRecoveryHash(event.target.value)} placeholder="Transaction hash from wallet activity" className="w-full rounded-lg border border-white/15 bg-black px-3 py-2 text-xs" />
                             <button type="button" disabled={checkingHistoryId !== null} onClick={() => void handleCctpHistory(item, "recover")} className="rounded-full border border-white/15 px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-40">Recover transaction</button>
                           </div> : null}
@@ -6453,6 +6474,7 @@ export function BridgeApp() {
                           {item.txHash ? <div><dt className="text-white/40">Transaction</dt><dd className="mt-1 font-mono">{item.txHash}</dd></div> : null}
                           {item.stargateBus?.ticketId !== undefined ? <div><dt className="text-white/40">Bus ticket</dt><dd className="mt-1 font-mono">#{item.stargateBus.ticketId}</dd></div> : null}
                           {(item.cctpNative ?? item.cctp)?.claimHash ? <div><dt className="text-white/40">Claim transaction</dt><dd className="mt-1 font-mono">{(item.cctpNative ?? item.cctp)!.claimHash}</dd></div> : null}
+                          {item.cctpNative?.expiredStellarClaimHash ? <div><dt className="text-white/40">Expired Stellar claim</dt><dd className="mt-1 font-mono">{item.cctpNative.expiredStellarClaimHash}</dd></div> : null}
                         </dl>
                         {item.error ? <p className="mt-3 whitespace-pre-wrap break-words text-xs leading-5 text-amber-200/80">{formatExecutionCopy(item.error)}</p> : null}
                       </details>

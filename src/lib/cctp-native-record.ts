@@ -10,6 +10,7 @@ export interface CctpNativeIntent {
 export type CctpNativeTransfer = CctpNativeIntent & {
   state: "preparing" | "burn_pending" | "attestation_pending" | "ready" | "claim_pending" | "complete" | "failed";
   burnHash?: string; claimHash?: string; sourceMessage?: Hex; eventAccount?: string;
+  stellarClaimMaxTime?: number; expiredStellarClaimHash?: string;
 };
 export function cctpUint(value: string, bits = 256) {
   if (typeof value !== "string" || !/^(0|[1-9]\d{0,77})$/.test(value) || BigInt(value) >= (BigInt(1) << BigInt(bits))) throw new Error(`Invalid CCTP u${bits} amount.`);
@@ -50,6 +51,10 @@ export function assertCctpNativeTransfer(value: unknown): asserts value is CctpN
   if (!value || typeof value !== "object") throw new Error("Invalid CCTP native record.");
   const t = value as CctpNativeTransfer;
   validateCctpNativeIntent(t);
+  if (t.stellarClaimMaxTime !== undefined && (t.destinationDomain !== 27 || !Number.isSafeInteger(t.stellarClaimMaxTime) || t.stellarClaimMaxTime <= 0) ||
+      t.expiredStellarClaimHash !== undefined && (t.destinationDomain !== 27 || !isCctpNativeHash(27, t.expiredStellarClaimHash))) {
+    throw new Error("Invalid Stellar claim recovery record.");
+  }
   if (t.sourceMessage !== undefined && (typeof t.sourceMessage !== "string" || !/^0x(?:[\da-f]{2}){376,8192}$/i.test(t.sourceMessage))) throw new Error("Invalid CCTP source message.");
   if (t.eventAccount !== undefined && (t.sourceDomain !== 5 || typeof t.eventAccount !== "string" || !/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(t.eventAccount))) throw new Error("Invalid Solana CCTP event account.");
   if (!["preparing", "burn_pending", "attestation_pending", "ready", "claim_pending", "complete", "failed"].includes(t.state) ||
