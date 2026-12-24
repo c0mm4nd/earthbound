@@ -1,9 +1,9 @@
 // Server-only orchestration. No private keys or broadcasts; wallets sign locally.
 import { Connection, VersionedTransaction } from "@solana/web3.js";
-import { createPublicClient, http, encodeFunctionData, erc20Abi, formatUnits, type Address, type Hex } from "viem";
+import { createPublicClient, http, decodeFunctionResult, encodeFunctionData, erc20Abi, formatUnits, type Address, type Hex } from "viem";
 import { cctpNetwork } from "./cctp";
 import { cctpApi } from "./cctp-api";
-import { CCTP_ABI, cctpEvm, cctpSourceMessage } from "./cctp-evm";
+import { CCTP_ABI, cctpApprovalAmounts, cctpApproveTransaction, cctpEvm, cctpSourceMessage } from "./cctp-evm";
 import { CCTP_CHAINS } from "./cctp-catalog";
 import { cctpAttesters } from "./cctp-message";
 import { nativeCctpBurnArgs, isCctpNativeHash } from "./cctp-native";
@@ -148,17 +148,22 @@ export async function prepareNativeCctp(t: CctpNativeTransfer, action: "prepare"
     else {
       const args = nativeCctpBurnArgs(t, domain), amount = BigInt(t.amount);
       const allowance = await client.readContract({ address: c.usdc as Address, abi: erc20Abi, functionName: "allowance", args: [payer as Address, c.messenger] });
-      if (allowance < amount) {
+      const [approvalAmount] = cctpApprovalAmounts(domain, allowance, amount);
+      if (approvalAmount !== undefined) {
         if (action === "burn") throw new Error("Confirm the USDC approval first.");
-        to = c.usdc as Address; prerequisite = true;
-        data = encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [c.messenger, allowance > BigInt(0) ? BigInt(0) : amount] });
+        prerequisite = true;
+        ({ to, data } = cctpApproveTransaction(t, approvalAmount));
       } else {
         to = c.messenger;
         const base = [amount, t.destinationDomain, args.mintRecipient, c.usdc as Address, args.destinationCaller, BigInt(t.maxFee), t.finality] as const;
         data = args.hook === "0x" ? encodeFunctionData({ abi: CCTP_ABI, functionName: "depositForBurn", args: base }) : encodeFunctionData({ abi: CCTP_ABI, functionName: "depositForBurnWithHook", args: [...base, args.hook] });
       }
     }
-    await client.call({ account: payer as Address, to, data, value: BigInt(0) });
+    const simulation = await client.call({ account: payer as Address, to, data, value: BigInt(0) });
+    if (prerequisite && simulation.data && simulation.data !== "0x" &&
+        !decodeFunctionResult({ abi: erc20Abi, functionName: "approve", data: simulation.data })) {
+      throw new Error("USDC approval simulation returned false.");
+    }
     return { transfer: t, prerequisite, step: nativeCctpStep(domain, { to, data, value: "0" }) };
   }
   if (domain === 5) {

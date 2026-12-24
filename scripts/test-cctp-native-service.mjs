@@ -5,14 +5,18 @@ import { createLoader } from './helpers/load-ts.mjs';
 import { StrKey } from '@stellar/stellar-sdk';
 const payer = '0x1111111111111111111111111111111111111111';
 const recipient = StrKey.encodeEd25519PublicKey(Buffer.alloc(32, 42));
-let allowance = 5n, chainId = 1, simulationFails = false;
+let allowance = 5n, chainId = 1, localDomain = 0, simulationFails = false, approvalResult = true;
 const calls = [], requests = [];
 const baseLoad = createLoader(), c = baseLoad('cctp-evm').cctpEvm(0);
 const remote = baseLoad('cctp-native-proof').cctpWireMessenger(27);
 const client = {
   getChainId: async () => chainId,
-  readContract: async ({ functionName }) => ({ localDomain: 0, remoteTokenMessengers: remote, paused: false, localMessageTransmitter: c.transmitter, signatureThreshold: 2n, allowance })[functionName],
-  call: async tx => { calls.push(tx); if (simulationFails) throw Error('simulation failed'); return {}; },
+  readContract: async ({ functionName }) => ({ localDomain, remoteTokenMessengers: remote, paused: false, localMessageTransmitter: c.transmitter, signatureThreshold: 2n, allowance })[functionName],
+  call: async tx => {
+    calls.push(tx);
+    if (simulationFails) throw Error('simulation failed');
+    return tx.data.startsWith('0x095ea7b3') ? { data: viem.encodeFunctionResult({ abi: viem.erc20Abi, functionName: 'approve', result: approvalResult }) } : {};
+  },
 };
 const load = createLoader({
   viem: { ...viem, createPublicClient: () => client },
@@ -45,4 +49,52 @@ test('changed account, network, pending intent and failed simulation stop plans 
   await assert.rejects(() => prepareNativeCctp({ ...t, state: 'burn_pending' }, 'prepare', payer), /recovery/);
   chainId = 8453; await assert.rejects(() => prepareNativeCctp(t, 'prepare', payer), /mainnet/); chainId = 1;
   simulationFails = true; await assert.rejects(() => prepareNativeCctp(t, 'prepare', payer), /simulation/); simulationFails = false;
+});
+
+test('Arc to Stellar replaces a partial USDC allowance once and rechecks before burning', async () => {
+  const arc = { ...t, sourceDomain: 26 };
+  const { executeNativeCctp } = load('cctp-native-client');
+  const source = load('cctp-evm').cctpEvm(26);
+  localDomain = 26; chainId = 5042;
+  const hash = '0x' + 'ab'.repeat(32);
+  for (const initial of [0n, 328074n, 1000000n, 1000001n]) {
+    allowance = initial;
+    const actions = [], sent = [];
+    await executeNativeCctp(arc, 'burn', payer, {
+      assertContext() {}, persist() {},
+      request: async (transfer, action) => {
+        actions.push(action);
+        if (action === 'receipt') return { state: 'confirmed' };
+        return prepareNativeCctp(transfer, action, payer);
+      },
+      send: async step => {
+        const { to, data } = step.transaction.encoded;
+        assert.equal(data, calls.at(-1).data);
+        if (to === source.usdc) {
+          const approval = viem.decodeFunctionData({ abi: viem.erc20Abi, data });
+          assert.equal(approval.functionName, 'approve');
+          assert.equal(approval.args[0].toLowerCase(), source.messenger);
+          assert.equal(approval.args[1], 1000000n);
+          allowance = approval.args[1];
+        } else {
+          assert.equal(to, source.messenger);
+          assert.equal(viem.decodeFunctionData({ abi: load('cctp-evm').CCTP_ABI, data }).functionName, 'depositForBurnWithHook');
+        }
+        sent.push(to);
+        return hash;
+      },
+    });
+    assert.deepEqual(actions, initial < 1000000n ? ['prepare', 'receipt', 'burn'] : ['prepare']);
+    assert.deepEqual(sent, initial < 1000000n ? [source.usdc, source.messenger] : [source.messenger]);
+  }
+  allowance = 1n;
+  await assert.rejects(prepareNativeCctp(arc, 'burn', payer), /approval/);
+  approvalResult = false;
+  await assert.rejects(prepareNativeCctp(arc, 'prepare', payer), /returned false/);
+  approvalResult = true;
+  const plan = await prepareNativeCctp(arc, 'prepare', payer);
+  plan.step.transaction.encoded.data = load('cctp-evm').cctpApproveTransaction(arc, 0n).data;
+  await assert.rejects(executeNativeCctp(arc, 'burn', payer, {
+    assertContext() {}, persist() {}, request: async () => plan, send: async () => assert.fail('must not sign a revoke'),
+  }), /exact Arc USDC approval/);
 });

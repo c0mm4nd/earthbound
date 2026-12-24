@@ -1,5 +1,5 @@
 import { encodeFunctionData, erc20Abi, pad, slice, type Address, type Hex, type PublicClient, type TransactionReceipt } from "viem";
-import { assertCctpTransfer, CCTP_ABI, cctpApproveTransaction, cctpBurnTransaction, cctpEvm, cctpSourceMessage, type CctpTransfer } from "./cctp-evm";
+import { assertCctpTransfer, CCTP_ABI, cctpApprovalAmounts, cctpApproveTransaction, cctpBurnTransaction, cctpEvm, cctpSourceMessage, type CctpTransfer } from "./cctp-evm";
 import { assertCctpMessage, cctpAttesters, parseCctpMessage, selectCctpAttestation } from "./cctp-message";
 
 export type CctpClient = Pick<PublicClient, "getChainId" | "readContract" | "getTransactionReceipt" | "getBlockNumber" | "call">;
@@ -132,7 +132,7 @@ export async function initiateCctpTransfer(t: CctpTransfer, deps: BurnDependenci
     if (fee > BigInt(t.maxFee)) throw new Error("CCTP fee increased. Review a new quote before burning USDC.");
   };
   await checkFee();
-  if (allowance < amount) for (const value of allowance > BigInt(0) ? [BigInt(0), amount] : [amount]) {
+  for (const value of cctpApprovalAmounts(t.sourceDomain, allowance, amount)) {
     deps.assertContext(); deps.step("Approving USDC for Circle CCTP");
     const hash = await deps.send(cctpApproveTransaction(t, value), "approval");
     const receipt = await deps.wait(hash, "approval");

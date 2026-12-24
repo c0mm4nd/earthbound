@@ -1,6 +1,7 @@
 import type { BridgeQuote, TransactionUserStep } from "./bridge-types";
 import type { CcipQuoteRequest } from "./ccip";
 import { cctpNetwork, isCctpUsdc } from "./cctp";
+import { cctpApproveTransaction } from "./cctp-evm";
 import { cctpForKey, cctpAccountEqual } from "./cctp-catalog";
 import { assertCctpNativeTransfer, submitNative, type CctpNativeTransfer } from "./cctp-native-lifecycle";
 import type { CctpNativePlan } from "./cctp-native-service";
@@ -57,6 +58,13 @@ export async function executeNativeCctp(t: CctpNativeTransfer, operation: "burn"
     if (!plan.prerequisite) {
       return submitNative(t, operation, submitted => deps.send(step, submitted), deps);
     }
+    if (domain === 26 && operation === "burn") {
+      const expected = cctpApproveTransaction(t, BigInt(t.amount));
+      const tx = step.transaction.encoded;
+      if (action !== "prepare" || tx.to?.toLowerCase() !== expected.to.toLowerCase() || tx.data !== expected.data || BigInt(tx.value ?? "0") !== expected.value) {
+        throw new Error("Expected one exact Arc USDC approval for Circle CCTP.");
+      }
+    }
     deps.assertContext();
     const hash = await deps.send(step, () => {});
     if (!hash) throw new Error("Preparation response is uncertain. Check wallet activity before continuing.");
@@ -68,9 +76,9 @@ export async function executeNativeCctp(t: CctpNativeTransfer, operation: "burn"
       await (deps.pause?.() ?? new Promise(resolve => setTimeout(resolve, 2000)));
     }
     if (!confirmed) throw new Error("Preparation confirmation is pending. Check wallet activity before continuing.");
-    // Stellar approval and burn are separate Soroban transactions. EVM may need
-    // allowance reset then approval; Solana may need its recipient ATA first.
-    if (domain === 27 && operation === "burn") action = "burn";
+    // After the single Arc or Stellar approval, require a fresh allowance
+    // check and burn simulation instead of requesting another approval.
+    if ((domain === 26 || domain === 27) && operation === "burn") action = "burn";
   }
   throw new Error("CCTP preparation needs another status check.");
 }
