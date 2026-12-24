@@ -22,8 +22,12 @@ export function assertNativeCctpQuote(quote: BridgeQuote, request: CcipQuoteRequ
 }
 export async function requestNativeCctp<T>(transfer: CctpNativeTransfer, action: string, extra: Record<string, unknown> = {}): Promise<T> {
   const response = await fetch("/api/bridge/cctp/native", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ transfer, action, ...extra }) });
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error ?? "CCTP service unavailable.");
+  // A gateway can replace the API error with an HTML page.
+  const result = await response.json().catch(() => null);
+  if (!result || typeof result !== "object" || Array.isArray(result)) {
+    throw new Error(`Invalid CCTP service response (HTTP ${response.status}). Check transfer status before retrying.`);
+  }
+  if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `CCTP service unavailable (HTTP ${response.status}).`);
   return result;
 }
 export type NativeCctpExecution = {

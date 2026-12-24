@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
+import * as sdk from '@stellar/stellar-sdk';
 import { scValToNative, StrKey, Account, MuxedAccount } from '@stellar/stellar-sdk';
+import { createLoader } from './helpers/load-ts.mjs';
 import { load, intent, stellar, nativeProof } from './helpers/cctp-native-fixture.mjs';
 const b = load('cctp-stellar'), n = load('cctp-native');
 const ops = b.cctpStellarBurnOperations(intent(27), 123456);
@@ -58,6 +60,29 @@ console.log('CCTP Stellar wallet: Freighter network/account binding, signed-mess
 const { xdr, nativeToScVal } = await import('@stellar/stellar-sdk');
 const { createCctpStellarMonitor } = load('cctp-stellar-monitor');
 const proof = nativeProof(27, stellar);
+let ledgerReads = 0, height = 123456;
+const service = createLoader({
+  '@stellar/stellar-sdk': { ...sdk, rpc: { ...sdk.rpc, Server: class {
+    async getNetwork() { return { passphrase: Networks.PUBLIC }; }
+    async getAccount(id) { return new Account(id, '1'); }
+    async getLatestLedger() { throw Error('LedgerHeader.scpValue.ext.v: unknown enum value 3'); }
+    async getHealth() { ledgerReads++; return { latestLedger: height }; }
+    async prepareTransaction(tx) { return tx; }
+  } } },
+})('cctp-stellar-service');
+const claimIntent = intent(26, { destinationDomain: 27, recipient: stellar });
+const claimXdr = await service.prepareCctpStellarTransaction(claimIntent, stellar, 'claim', proof);
+const claimTx = TransactionBuilder.fromXDR(claimXdr, Networks.PUBLIC);
+assert.equal(claimTx.operations[0].func.invokeContract.functionName.toString(), 'mint_and_forward');
+assert.equal(claimTx.signatures.length, 0);
+assert.equal(ledgerReads, 0, 'claim needs no ledger header or height');
+await assert.rejects(service.prepareCctpStellarTransaction(claimIntent, stellar, 'claim'), /proof/);
+const approvalXdr = await service.prepareCctpStellarTransaction(intent(27), stellar, 'prepare');
+const approvalTx = TransactionBuilder.fromXDR(approvalXdr, Networks.PUBLIC);
+assert.equal(scValToNative(approvalTx.operations[0].func.invokeContract.args[3]), height + 120);
+height = 0;
+await assert.rejects(service.prepareCctpStellarTransaction(intent(27), stellar, 'prepare'), /ledger number/);
+
 let receiptStatus = 'SUCCESS', rpcNetwork = Networks.PUBLIC, emitter = n.CCTP_STELLAR.transmitter, receiptHash = hash;
 const event = () => xdr.ContractEvent.fromXdrObject({ ext: { v: 0 }, contractId: StrKey.decodeContract(emitter), type: 1,
   body: { v: 0, v0: { topics: [nativeToScVal('message_sent', { type: 'symbol' }).toXdrObject()], data: nativeToScVal({ message: Buffer.from(proof.message.slice(2), 'hex') }).toXdrObject() } } });

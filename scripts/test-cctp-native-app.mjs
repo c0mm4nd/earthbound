@@ -14,6 +14,15 @@ const { CCTP_CHAINS } = load('cctp-catalog');
 const { getCctpBridgeQuotes, mergeCctpTokens } = load('cctp-bridge');
 const { assertNativeCctpQuote, executeNativeCctp } = load('cctp-native-client');
 const { parseExecutionHistory, recoverExecutionHistory, mergeExecutionHistory } = load('execution-history');
+test('CCTP claim handles a gateway HTML response and preserves JSON errors', async () => {
+  let response = new Response('<!DOCTYPE html><title>Bad gateway</title>', { status: 502 });
+  const { requestNativeCctp } = createLoader({}, { fetch: async () => response })('cctp-native-client');
+  await assert.rejects(requestNativeCctp({}, 'claim'), /HTTP 502.*Check transfer status/);
+  response = Response.json({ error: 'Stellar simulation failed.' }, { status: 502 });
+  await assert.rejects(requestNativeCctp({}, 'claim'), /Stellar simulation failed/);
+  response = Response.json({ transfer: { state: 'ready' } });
+  assert.equal((await requestNativeCctp({}, 'status')).transfer.state, 'ready');
+});
 const address = domain => domain === 5 ? wallet : domain === 27 ? stellar : domain === 0 ? evm : '0x123';
 const hash = domain => domain === 5 ? '1'.repeat(64) : domain === 8 ? wallet : domain === 27 ? 'ab'.repeat(32) : '0x' + '01'.repeat(32);
 function request(source, destination) {
