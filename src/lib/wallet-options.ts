@@ -12,7 +12,8 @@ export const WALLET_NETWORKS = [
 ] as const;
 
 export type WalletNetwork = (typeof WALLET_NETWORKS)[number]["type"];
-export type WalletOption = { id: string; label: string; installed: boolean };
+// null means the wallet SDK checks availability when the user connects.
+export type WalletOption = { id: string; label: string; installed: boolean | null };
 export type WalletSession = { address: string; label: string; walletId?: string };
 
 export function walletIdentifier(wallet: { id?: string; name: string }): string {

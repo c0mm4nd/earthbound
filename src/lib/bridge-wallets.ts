@@ -362,7 +362,7 @@ export function getExternalWalletOptions(chainType: BridgeChainType): WalletOpti
   if (chainType === "CANTON") return [{ id: "canton-official", label: "Canton wallets", installed: true }];
   if (chainType === "APTOS") return aptosWalletEntries().map(({ id, label }) => ({ id, label, installed: true }));
   if (chainType === "STARKNET") return starknetWalletEntries().map(({ id, label }) => ({ id, label, installed: true }));
-  if (chainType === "STELLAR") return [{ id: "freighter", label: "Freighter", installed: Boolean((window as Window & { freighter?: boolean }).freighter) }];
+  if (chainType === "STELLAR") return [{ id: "freighter", label: "Varial Wallet (Freighter)", installed: null }];
   if (chainType === "TRON") return [{ id: "tronlink", label: "TronLink", installed: Boolean(window.tronLink || window.tronWeb) }];
   return [];
 }

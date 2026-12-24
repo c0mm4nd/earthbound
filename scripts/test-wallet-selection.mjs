@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { Script } from 'node:vm';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import ts from 'typescript';
 const require = createRequire(import.meta.url);
 function load(file, dependencies, globals = {}) {
   const commonJsModule = { exports: {} };
   const { outputText } = ts.transpileModule(readFileSync(new URL(file, import.meta.url), 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 },
+    fileName: file,
+    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, jsx: ts.JsxEmit.ReactJSX },
   });
   new Script(outputText).runInNewContext({ module: commonJsModule, exports: commonJsModule.exports, require: (id) => dependencies[id] ?? require(id), ...globals });
   return commonJsModule.exports;
@@ -108,8 +111,28 @@ const stellar = load('../src/lib/stellar-wallet.ts', {
     WatchWalletChanges: class { watch(callback) { walletCallback = callback; } stop() { stopped = true; } },
   },
 });
+// Varial can respond to SDK messages without injecting window.freighter.
+const { getExternalWalletOptions, connectExternalWallet } = load('../src/lib/bridge-wallets.ts', {
+  './stellar-wallet': stellar, './solana-confirmation': {}, '@/lib/rpc-config': {},
+  '@iota/iota-sdk/client': {}, '@iota/iota-sdk/utils': {}, '@mysten/sui/utils': {}, '@solana/web3.js': {},
+}, { window: {} });
+const { WalletManagerModal } = load('../src/components/wallet-manager-modal.tsx', {
+  '@/lib/wallet-options': load('../src/lib/wallet-options.ts', {}),
+});
+const walletDialog = initialNetwork => renderToStaticMarkup(createElement(WalletManagerModal, {
+  initialNetwork, sessions: {}, getOptions: getExternalWalletOptions,
+}));
+const stellarDialog = walletDialog('STELLAR');
+assert.match(stellarDialog, /Varial Wallet \(Freighter\).*?>Connect</);
+assert.doesNotMatch(stellarDialog, /<button[^>]* disabled=/);
+assert.doesNotMatch(stellarDialog, /No compatible|Not detected/);
+assert.match(walletDialog('TRON'), /No compatible Tron wallet detected/);
 await assert.rejects(stellar.connectStellarWallet(), /Select/);
-assert.equal((await stellar.connectStellarWallet('freighter')).address, account);
+const [option] = getExternalWalletOptions('STELLAR');
+const session = await connectExternalWallet('STELLAR', option.id);
+assert.equal(session.address, account);
+assert.equal(session.walletId, 'freighter');
+assert.equal(session.label, 'Varial Wallet');
 detected = false;
 await assert.rejects(stellar.connectStellarWallet('freighter'), /not detected/);
 detected = true; networkPassphrase = 'testnet';

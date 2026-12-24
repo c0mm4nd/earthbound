@@ -69,15 +69,21 @@ export function WalletManagerModal({ initialNetwork, sessions, getOptions, onCon
       <p className="mt-5 text-sm text-white/60">{session ? `Switch ${networkLabel} wallet` : `Connect ${networkLabel} wallet`}</p>
       <div className="mt-3 space-y-2">
         {wallets.map((wallet) => (
-          <button key={wallet.id} type="button" disabled={!wallet.installed || pending !== null || session?.walletId === wallet.id}
+          <button key={wallet.id} type="button" disabled={wallet.installed === false || pending !== null || session?.walletId === wallet.id}
             onClick={() => void run(wallet.id, () => onConnect(network, wallet.id))}
             className="flex w-full items-center justify-between gap-3 rounded-xl border border-white/12 bg-white/[0.04] px-3 py-2.5 text-xs transition hover:bg-white/[0.08] disabled:cursor-not-allowed disabled:opacity-45">
             <span className="font-medium">{wallet.label}</span>
-            <span className="text-xs text-white/50">{pending === wallet.id ? "Connecting…" : session?.walletId === wallet.id ? "Connected" : wallet.installed ? (network === "TON" ? "Choose wallet" : "Detected") : "Not detected"}</span>
+            <span className="text-xs text-white/50">
+              {pending === wallet.id ? "Connecting…"
+                : session?.walletId === wallet.id ? "Connected"
+                : wallet.installed === null ? "Connect"
+                : !wallet.installed ? "Not detected"
+                : network === "TON" ? "Choose wallet" : "Detected"}
+            </span>
           </button>
         ))}
       </div>
-      {!wallets.some((wallet) => wallet.installed) ? <p className="mt-3 text-sm text-white/60">No compatible {networkLabel} wallet detected. Install or enable a wallet, then refresh this page.</p> : null}
+      {wallets.every((wallet) => wallet.installed === false) ? <p className="mt-3 text-sm text-white/60">No compatible {networkLabel} wallet detected. Install or enable a wallet, then refresh this page.</p> : null}
       {error ? <p role="alert" className="mt-3 text-sm text-red-300">{error}</p> : null}
     </dialog>
   );
